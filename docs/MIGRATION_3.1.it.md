@@ -1,6 +1,6 @@
 # Guida di migrazione a IAMClient4D 3.1 (dalla 2.x e dalla 3.0)
 
-<!-- Traduzione italiana di docs/MIGRATION_3.1.md, allineata al commit 2291ad7. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
+<!-- Traduzione italiana di docs/MIGRATION_3.1.md, allineata al commit 0150338. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
 
 [English](MIGRATION_3.1.md) | **Italiano**
 
@@ -830,7 +830,7 @@ Le chiavi `CONTEXT_KEY_STD_JSON` e `CONTEXT_KEY_KC_JSON` non vengono più valori
 - **Admin API:** gestione degli identity provider (Entra ID, Google, Facebook, SPID, CIE) e delle identità federate, eccezioni specifiche per i diversi errori e riutilizzo delle connessioni tramite un pool di client HTTP.
 - **DMVCFramework 3.5:** integrazione tramite filter bundle, supporto per Minimal API e OpenAPI 3, trasformazione dei claim e risposta HTTP 503 quando l'identity provider non è disponibile.
 - **Async.Core:** le operazioni possono funzionare senza dipendere dal main thread; è disponibile la modalità `dmInline`, le attese non bloccano i thread del pool e le eccezioni conservano tutte le informazioni originali.
-- **Novità della 3.1:** accesso ai dati dell'utente attraverso un unico oggetto (`IIAM4DUser`, disponibile tramite `GetUser` nel client e `Context.IAMUser` in DMVC), `TIAM4DUserInfoClient` per gestire un access token ricevuto da un altro processo, `RevokeUserConsent`, personalizzazione dei testi delle pagine di callback, limiti alla dimensione delle risposte HTTP e possibilità di fornire alla libreria un thread pool proprio, da usare in una DLL (`TAsyncCore.ThreadPool`).
+- **Novità della 3.1:** accesso ai dati dell'utente attraverso un unico oggetto (`IIAM4DUser`, disponibile tramite `GetUser` nel client e `Context.IAMUser` in DMVC), `TIAM4DUserInfoClient` per gestire un access token ricevuto da un altro processo, il supporto per access token senza dati personali (DMVC e `TIAM4DUserInfoClient` leggono da UserInfo i dati dell'utente mancanti), `RevokeUserConsent`, personalizzazione dei testi delle pagine di callback, limiti alla dimensione delle risposte HTTP e possibilità di fornire alla libreria un thread pool proprio, da usare in una DLL (`TAsyncCore.ThreadPool`).
 
 Per maggiori informazioni sulle funzionalità della libreria, consultare il [README](../README.it.md).
 

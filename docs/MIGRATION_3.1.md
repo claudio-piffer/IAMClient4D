@@ -830,7 +830,7 @@ The library no longer populates `CONTEXT_KEY_STD_JSON` and `CONTEXT_KEY_KC_JSON`
 - **Admin API:** identity provider management (Entra ID, Google, Facebook, SPID and CIE), federated identity management, typed exceptions and HTTP connection pooling.
 - **DMVCFramework 3.5:** support for filter bundles, Minimal API and OpenAPI 3, claims transformation and HTTP 503 responses when the identity provider is unavailable.
 - **Async.Core:** operations that do not depend on the main thread, a `dmInline` dispatch mode, non-blocking timer-based waits and preservation of exception details.
-- **3.1:** a unified representation of the authenticated user (`IIAM4DUser`, accessible through `GetUser` on the client and `Context.IAMUser` in DMVC), `TIAM4DUserInfoClient` for access tokens received from another process, `RevokeUserConsent`, customisable callback page text, response size limits and the option to give the library a thread pool of your own, for use in a DLL (`TAsyncCore.ThreadPool`).
+- **3.1:** a unified representation of the authenticated user (`IIAM4DUser`, accessible through `GetUser` on the client and `Context.IAMUser` in DMVC), `TIAM4DUserInfoClient` for access tokens received from another process, support for access tokens without personal data (DMVC and `TIAM4DUserInfoClient` read the missing user information from UserInfo), `RevokeUserConsent`, customisable callback page text, response size limits and the option to give the library a thread pool of your own, for use in a DLL (`TAsyncCore.ThreadPool`).
 
 See the [README](../README.md) for more details.
 
