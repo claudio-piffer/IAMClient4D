@@ -6,7 +6,7 @@ This file documents all notable changes to IAMClient4D.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html), with one exception: minor releases may introduce breaking changes. These are listed in the *Breaking* section, and the [migration guide](docs/MIGRATION_3.1.md) explains how to update existing code.
 
-## [3.1.0] - Unreleased
+## [3.1.0] - 2026-12-12
 
 ### Highlights
 

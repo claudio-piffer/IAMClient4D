@@ -1,6 +1,6 @@
 # Guida di migrazione a IAMClient4D 3.1 (dalla 2.x e dalla 3.0)
 
-<!-- Traduzione italiana di docs/MIGRATION_3.1.md, allineata al commit 0150338. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
+<!-- Traduzione italiana di docs/MIGRATION_3.1.md, allineata al commit 55335c1. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
 
 [English](MIGRATION_3.1.md) | **Italiano**
 
@@ -12,7 +12,7 @@ Come consultare la guida:
 - Se si parte dalla 3.0, consultare il [capitolo 11](#11-dalla-30-alla-31) e la [checklist](#12-checklist) a partire dal punto 11.
 - Quando è necessario modificare il codice, vengono riportati due esempi, **prima** (2.1 o 3.0) e **dopo** (3.1), accompagnati dalle indicazioni operative nella sezione **Cosa fare**, dove presente.
 - Gli esempi "dopo" compilano con la 3.1. Gli esempi "prima (2.1)" compilano con la 2.1, ad eccezione di quelli relativi a DMVCFramework: il middleware della 2.1 richiede una versione di DMVCFramework precedente alla 3.5, non supportata dalla serie 3.x. Questi esempi sono quindi stati verificati soltanto rispetto alle dichiarazioni della 2.1. Gli esempi "prima (3.0)" compilano sia con la 3.0 sia con la 3.1: ciò che cambia è il comportamento, non il codice.
-- Le modifiche della 3.1 sono documentate nel [CHANGELOG](../CHANGELOG.it.md#310---unreleased).
+- Le modifiche della 3.1 sono documentate nel [CHANGELOG](../CHANGELOG.it.md#310---2026-12-12).
 
 Indice:
 
@@ -838,7 +838,7 @@ Per maggiori informazioni sulle funzionalità della libreria, consultare il [REA
 
 ## 11. Dalla 3.0 alla 3.1
 
-Questa sezione descrive le modifiche della 3.1 che possono introdurre incompatibilità con il codice scritto per la 3.0. L'elenco completo è disponibile nel [CHANGELOG](../CHANGELOG.it.md#310---unreleased).
+Questa sezione descrive le modifiche della 3.1 che possono introdurre incompatibilità con il codice scritto per la 3.0. L'elenco completo è disponibile nel [CHANGELOG](../CHANGELOG.it.md#310---2026-12-12).
 
 ### 11.1 Requisiti e search path
 

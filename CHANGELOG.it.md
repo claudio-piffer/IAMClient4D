@@ -1,6 +1,6 @@
 # Changelog
 
-<!-- Traduzione italiana di CHANGELOG.md, allineata al commit 60e2d78. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
+<!-- Traduzione italiana di CHANGELOG.md, allineata al commit 55335c1. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
 
 [English](CHANGELOG.md) | **Italiano**
 
@@ -8,7 +8,7 @@ Questo file documenta tutte le modifiche rilevanti di IAMClient4D.
 
 Il formato segue [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Il progetto adotta il [Semantic Versioning](https://semver.org/spec/v2.0.0.html), con un'eccezione: le minor release possono introdurre modifiche incompatibili. Queste sono elencate nella sezione *Modifiche incompatibili*, mentre la [guida di migrazione](docs/MIGRATION_3.1.it.md) spiega come aggiornare il codice esistente.
 
-## [3.1.0] - Unreleased
+## [3.1.0] - 2026-12-12
 
 ### In evidenza
 

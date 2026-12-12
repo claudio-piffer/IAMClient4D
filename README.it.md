@@ -1,4 +1,4 @@
-<!-- Traduzione italiana di README.md, allineata al commit 60e2d78. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
+<!-- Traduzione italiana di README.md, allineata al commit 55335c1. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
 
 <div align="center">
 
@@ -417,7 +417,7 @@ L'annullamento di un login non è considerato un errore: viene chiamato `OnFinal
 
 **Aggiornamento dalla 3.0 alla 3.1:** l'integrazione con DMVC richiede ora DMVCFramework 3.5.0 e il provider TMS richiede TMS Cryptography Pack 1.5.1. Le unit DMVC sono state spostate in `src\DMVC` e `src\Lib\DelphiCSPRNG\src` va tolto dal search path del progetto. Il login chiama ora UserInfo per impostazione predefinita; per basarsi sul solo token si usa `WithUserLoadMode(ulmTokenOnly)`. In DMVC, `LoggedUser.UserName` contiene ora lo username e interfacce come `IIAM4DClient` e `IIAM4DClientConfigBuilder` hanno nuovi metodi.
 
-Il capitolo 11 della [guida di migrazione](docs/MIGRATION_3.1.it.md#11-dalla-30-alla-31) spiega come adattare il codice, con esempi delle API vecchie e nuove. La sezione *Modifiche incompatibili* del [CHANGELOG](CHANGELOG.it.md#310---unreleased) elenca tutte le modifiche incompatibili.
+Il capitolo 11 della [guida di migrazione](docs/MIGRATION_3.1.it.md#11-dalla-30-alla-31) spiega come adattare il codice, con esempi delle API vecchie e nuove. La sezione *Modifiche incompatibili* del [CHANGELOG](CHANGELOG.it.md#310---2026-12-12) elenca tutte le modifiche incompatibili.
 
 ## Documentazione di riferimento
 

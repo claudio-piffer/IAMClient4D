@@ -10,7 +10,7 @@ How to use this guide:
 - If you are upgrading from 3.0, start with [chapter 11](#11-from-30-to-31) and continue with the [checklist](#12-checklist) from item 11 onwards.
 - Where code changes are needed, you will find a **before** (2.1 or 3.0) and an **after** (3.1) example, together with a **what to do** note.
 - The "after" snippets compile against 3.1. The "before (2.1)" snippets compile against 2.1, except for the DMVC examples. The 2.1 middleware requires a version of DMVCFramework older than 3.5, which is not supported by 3.x, so those examples have only been checked against the 2.1 declarations. The "before (3.0)" snippets compile against both 3.0 and 3.1, but their runtime behaviour differs.
-- The changes introduced in 3.1 are documented in the [CHANGELOG](../CHANGELOG.md#310---unreleased).
+- The changes introduced in 3.1 are documented in the [CHANGELOG](../CHANGELOG.md#310---2026-12-12).
 
 Contents:
 
@@ -838,7 +838,7 @@ See the [README](../README.md) for more details.
 
 ## 11. From 3.0 to 3.1
 
-This chapter covers the changes introduced in 3.1 that may affect existing 3.0 applications. For a complete list, see the [CHANGELOG](../CHANGELOG.md#310---unreleased).
+This chapter covers the changes introduced in 3.1 that may affect existing 3.0 applications. For a complete list, see the [CHANGELOG](../CHANGELOG.md#310---2026-12-12).
 
 ### 11.1 Requirements and search path
 

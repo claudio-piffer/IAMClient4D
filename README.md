@@ -415,7 +415,7 @@ Cancelling a login is not treated as an error: `OnFinally` is called, but `OnErr
 
 **Upgrading from 3.0 to 3.1:** The DMVC integration now requires DMVCFramework 3.5.0, and the TMS provider requires TMS Cryptography Pack 1.5.1. The DMVC units have moved to `src\DMVC`, and `src\Lib\DelphiCSPRNG\src` must be removed from the project search path. Login now calls UserInfo by default; use `WithUserLoadMode(ulmTokenOnly)` if you want to rely on the token alone. In DMVC, `LoggedUser.UserName` now represents the username, and interfaces such as `IIAM4DClient` and `IIAM4DClientConfigBuilder` have new methods.
 
-Chapter 11 of the [migration guide](docs/MIGRATION_3.1.md#11-from-30-to-31) explains how to adapt your code, with examples of the old and new APIs. The *Breaking* section of the [CHANGELOG](CHANGELOG.md#310---unreleased) lists all incompatible changes.
+Chapter 11 of the [migration guide](docs/MIGRATION_3.1.md#11-from-30-to-31) explains how to adapt your code, with examples of the old and new APIs. The *Breaking* section of the [CHANGELOG](CHANGELOG.md#310---2026-12-12) lists all incompatible changes.
 
 ## Reference
 
