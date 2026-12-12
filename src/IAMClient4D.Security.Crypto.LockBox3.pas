@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Security.Crypto.LockBox3.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -301,6 +301,8 @@ var
   LZeroBits: Integer;
 begin
   Result := False;
+  if ASaltLen < 0 then
+    Exit;
 
   LHLen := GetHashLength(AHashAlg);
   LSLen := ASaltLen;
@@ -328,7 +330,8 @@ begin
   LZeroBits := 8 * LEmLen - AEmBits;
   if LZeroBits > 0 then
   begin
-    LBitMask := $FF shl (8 - LZeroBits);
+    // Byte(): the shift is an Integer and its high bits do not fit a Byte under {$R+}
+    LBitMask := Byte($FF shl (8 - LZeroBits));
     if (LMaskedDB[0] and LBitMask) <> 0 then
       Exit;
   end;
@@ -355,12 +358,15 @@ begin
     Exit;
 
   SetLength(LSalt, LSLen);
-  Move(LDB[Length(LDB) - LSLen], LSalt[0], LSLen);
-
   SetLength(LMPrime, 8 + LHLen + LSLen);
   FillChar(LMPrime[0], 8, 0);
   Move(LMHash[0], LMPrime[8], LHLen);
-  Move(LSalt[0], LMPrime[8 + LHLen], LSLen);
+  // An empty salt has no element to index
+  if LSLen > 0 then
+  begin
+    Move(LDB[Length(LDB) - LSLen], LSalt[0], LSLen);
+    Move(LSalt[0], LMPrime[8 + LHLen], LSLen);
+  end;
 
   LHPrime := ComputeHash(LMPrime, AHashAlg);
 

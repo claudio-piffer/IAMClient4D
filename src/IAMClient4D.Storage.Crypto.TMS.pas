@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Storage.Crypto.TMS.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -157,7 +157,7 @@ var
   LTag: TBytes;
   LErr: Integer;
 begin
-  LAES := TAESModes.Create;
+  LAES := TAESModes.Create(nil);
   try
     LNonce := TIAM4DCryptoUtils.GenerateSecureRandomBytes(GCM_NONCE_SIZE);
 
@@ -214,7 +214,7 @@ begin
   Move(ACiphertext[GCM_NONCE_SIZE + LCipherLen], LTag[0], GCM_TAG_SIZE);
 
   LAuthenticated := False;
-  LAES := TAESModes.Create;
+  LAES := TAESModes.Create(nil);
   try
     SetLength(Result, LCipherLen);
 

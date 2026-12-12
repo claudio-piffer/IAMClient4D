@@ -1,5 +1,7 @@
 # Scientific Calculator (DMVCFramework samples)
 
+**English** | [Italiano](README.it.md)
+
 Two REST servers with the same API, a scientific calculator secured by IAMClient4D and Keycloak, and a web client of both:
 
 | Project | Style | Default port |
@@ -30,9 +32,9 @@ Dependencies point inwards: Domain <- Application <- Infrastructure / Presentati
 
 - `Calculator.Presentation.Composition`: the only unit that knows every layer. It registers `ICalculatorService` in the DMVC service container (singleton, history and clock injected) and sets up what both engines share: error mapping, CORS, the IAMClient4D JWT filters, OpenAPI document and Swagger UI.
 - `Calculator.Presentation.Settings`: configuration (below) and the public `GET /api/info` description.
-- `Calculator.Presentation.Security`: the role names and the bridge from the validated token (`AContext.JWT`, `AContext.LoggedUser`) to `TCaller` and to the `/api/me` profile.
+- `Calculator.Presentation.Security`: the role names and the bridge from the user of IAMClient4D (`AContext.IAMUser`: the access token, or UserInfo when the token lacks username, given or family name) to `TCaller` and to the `/api/me` profile.
 - `Calculator.Presentation.Errors`: domain errors become `422` problem+json.
-- `Calculator.Presentation.Requests`: the statistics body, parsed by hand (see [DMVC notes](#dmvc-350-rc10-notes)).
+- `Calculator.Presentation.Requests`: the statistics body, parsed by hand (see [DMVC notes](#dmvc-350-notes)).
 - `Calculator.Presentation.SwaggerUI`: Swagger UI page from a pinned CDN, checked with Subresource Integrity.
 
 ### Security in the two servers
@@ -90,9 +92,11 @@ Roles are client roles of the `api-server` client (the audience).
 | `GET /api/number-theory/combinatorics?n=&k=` | `calculator-user` | C(n,k) and P(n,k), n <= 1000 |
 | `POST /api/statistics/describe` | `calculator-advanced` | body `{"values": [1, 2.5, 4], "sample": false}` |
 | `POST /api/equations/quadratic` | `calculator-advanced` | body `{"a": 1, "b": -3, "c": 2}`, real or complex roots |
-| `GET /api/me` | any valid token | claims and roles the API sees |
-| `GET /api/history` | any valid token | your last calculations, most recent first |
-| `DELETE /api/history` | any valid token | clears your history |
+| `GET /api/me` | any user | the user and the roles the API sees |
+| `GET /api/history` | any user | your last calculations, most recent first |
+| `DELETE /api/history` | any user | clears your history |
+
+Every protected endpoint reads its caller as a person (`Context.IAMUser`): a token of no person, such as a client credentials token, gets `403` (UserInfo refuses it: it has no `openid` scope).
 
 Successful responses are wrapped in `{"data": ...}`:
 
@@ -114,9 +118,8 @@ Docker\start.cmd      & rem Linux/macOS: Docker/start.sh; Keycloak on http://loc
 
 - client roles `calculator-user` and `calculator-advanced` of `api-server`, the audience the servers require;
 - users `student` / `Student#2026` (`calculator-user`) and `scientist` / `Scientist#2026` (both roles);
-- the confidential client `iam4d-sample-service` (client credentials, secret `iam4d-test-only-secret`), whose service account has `calculator-user`;
 - the confidential client `calculator-web` of the web client: standard flow only, PKCE S256, redirect URI `http://localhost:8092/auth/callback`, post-logout redirect URI `http://localhost:8092/`, secret `calculator-web-test-only-secret`;
-- the tokens of these clients and of `iam4d-sample-app` carry the audience `api-server` (an audience mapper on each client).
+- the tokens of `calculator-web` and of `iam4d-sample-app` carry the audience `api-server` (an audience mapper on each client).
 
 The client secrets are sample values, public with the repository: never reuse them outside this local Keycloak. For a web client on another host or port, change the redirect URI and the post-logout redirect URI of `calculator-web` to match `CALC_WEB_PUBLIC_URL`.
 
@@ -134,7 +137,7 @@ Environment variables, or a `.env` file next to the executable (DMVC dotEnv). Th
 |----------|---------|-|
 | `IAM4D_ISSUER` | `http://localhost:18180/auth/realms/iamclient4d` (the Keycloak of `Docker/`) | realm URL, the `iss` of the tokens: with the profile `tls` of `Docker/`, `https://<DOMAIN_NAME>:<GATEWAY_PORT>/auth/realms/iamclient4d` |
 | `IAM4D_AUDIENCE` | `api-server` | required `aud`, and the client whose roles are checked |
-| `IAM4D_ALLOW_SELF_SIGNED` | `true` | accept the self-signed certificate of the gateway of `Docker/` (profile `tls`) when reading the JWKS; `false` in production |
+| `IAM4D_ALLOW_SELF_SIGNED` | `false` | `true` accepts the self-signed certificate of the gateway of `Docker/` (profile `tls`): any certificate within its dates, host name and chain not checked. Only for that test gateway, never in production |
 | `CALC_CORS_ORIGINS` | `*` | allowed CORS origins, comma separated |
 | `CALC_CONTROLLERS_PORT` | `8090` | port of the controller server |
 | `CALC_MINIMAL_PORT` | `8091` | port of the Minimal API server |
@@ -165,22 +168,13 @@ The issuer must be the URL the clients use to reach Keycloak: Keycloak writes it
 
 ## Getting a token and using Swagger UI
 
-**Service account** of `iam4d-sample-service` (role `calculator-user` only):
-
-```bash
-curl -X POST "http://localhost:18180/auth/realms/iamclient4d/protocol/openid-connect/token" \
-  -d grant_type=client_credentials -d client_id=iam4d-sample-service -d client_secret=iam4d-test-only-secret
-```
-
-The `access_token` of the answer calls the elementary, trigonometry, expression and number theory endpoints; statistics and equations answer `403`.
-
 **Users** `student` and `scientist`: the simplest way is the [web client](#web-client), whose Profile page shows the claims of the token. Otherwise sign in from an IAMClient4D client, e.g. `samples/VCL/KeycloakClient`, whose defaults are this Keycloak (base URL `http://localhost:18180/auth`, realm `iamclient4d`, public client `iam4d-sample-app`, authorization code with PKCE): after the login it shows the access token.
 
 **Swagger UI**: open `http://localhost:8090/swagger` (or 8091), *Authorize*, paste the access token without the `Bearer ` prefix (the scheme is HTTP bearer, Swagger UI adds it), then *Try it out*. Tokens last 5 minutes in the realm: paste a new one when calls start answering `401`.
 
-## DMVC 3.5.0-rc10 notes
+## DMVC 3.5.0 notes
 
-The samples work around a few issues of the vendored DMVCFramework 3.5.0-silicon-rc10:
+The samples work around a few issues of DMVCFramework 3.5.0 (found in 3.5.0-silicon-rc10, still there in the release):
 
 - **`TArray<Double>` from JSON integers**: the body binder builds an integer array for `[1, 2, 3]` (invalid typecast) and rejects `[1, 2.5]` ("types in the array must be homogeneous"). `POST /api/statistics/describe` parses its body by hand (`Calculator.Presentation.Requests`); malformed input is a `400`.
 - **Minimal API record binding leaks**: a query record bound by `MapGet<TRecord, ...>` leaks one string per managed field on every request. The query records have no string field; `unit` of the trigonometry endpoint is read from the request in the handler.

@@ -52,6 +52,10 @@ type
   /// <para>
   /// <b>Thread-safety:</b> stateless apart from the key, safe for concurrent use.
   /// </para>
+  /// <para>
+  /// While TaurusTLS has OpenSSL unloaded, and at the end of the program, Encrypt and Decrypt raise
+  /// EIAM4DOpenSSLException (see TIAM4DOpenSSL).
+  /// </para>
   /// </remarks>
   TIAM4DTaurusTLSStorageCryptoProvider = class(TInterfacedObject, IIAM4DStorageCryptoProvider)
   private const
@@ -127,16 +131,20 @@ var
   LTail: array[0..GCM_TAG_SIZE - 1] of Byte;
 begin
   SetLength(LNonce, GCM_NONCE_SIZE);
-  Check(RAND_bytes(@LNonce[0], GCM_NONCE_SIZE), 'RAND_bytes');
-
   SetLength(LCipher, Length(APlaintext));
   SetLength(LTag, GCM_TAG_SIZE);
   LLen := 0;
 
-  LCtx := EVP_CIPHER_CTX_new();
-  if LCtx = nil then
-    raise EIAM4DStorageEncryptionException.Create(GetProviderName, 'EVP_CIPHER_CTX_new failed');
+  // Every OpenSSL call inside the try (EVP_CIPHER_CTX_free takes nil)
+  LCtx := nil;
+  TIAM4DOpenSSL.EnterCalls;
   try
+    Check(RAND_bytes(@LNonce[0], GCM_NONCE_SIZE), 'RAND_bytes');
+
+    LCtx := EVP_CIPHER_CTX_new();
+    if LCtx = nil then
+      raise EIAM4DStorageEncryptionException.Create(GetProviderName, 'EVP_CIPHER_CTX_new failed');
+
     Check(EVP_EncryptInit_ex(LCtx, EVP_aes_256_gcm(), nil, nil, nil), 'EVP_EncryptInit_ex');
     Check(EVP_CIPHER_CTX_ctrl(LCtx, EVP_CTRL_GCM_SET_IVLEN, GCM_NONCE_SIZE, nil), 'Set IV length');
     Check(EVP_EncryptInit_ex(LCtx, nil, nil, @FKey[0], @LNonce[0]), 'EVP_EncryptInit_ex (key)');
@@ -159,8 +167,12 @@ begin
 
     Result := LNonce + LCipher + LTag;
   finally
-    EVP_CIPHER_CTX_free(LCtx);
-    ERR_clear_error();
+    try
+      EVP_CIPHER_CTX_free(LCtx);
+      ERR_clear_error();
+    finally
+      TIAM4DOpenSSL.LeaveCalls;
+    end;
   end;
 end;
 
@@ -193,10 +205,14 @@ begin
   LLen := 0;
   LAuthenticated := False;
 
-  LCtx := EVP_CIPHER_CTX_new();
-  if LCtx = nil then
-    raise EIAM4DStorageDecryptionException.Create(GetProviderName, 'EVP_CIPHER_CTX_new failed');
+  // Every OpenSSL call inside the try (EVP_CIPHER_CTX_free takes nil)
+  LCtx := nil;
+  TIAM4DOpenSSL.EnterCalls;
   try
+    LCtx := EVP_CIPHER_CTX_new();
+    if LCtx = nil then
+      raise EIAM4DStorageDecryptionException.Create(GetProviderName, 'EVP_CIPHER_CTX_new failed');
+
     Check(EVP_DecryptInit_ex(LCtx, EVP_aes_256_gcm(), nil, nil, nil), 'EVP_DecryptInit_ex');
     Check(EVP_CIPHER_CTX_ctrl(LCtx, EVP_CTRL_GCM_SET_IVLEN, GCM_NONCE_SIZE, nil), 'Set IV length');
     Check(EVP_DecryptInit_ex(LCtx, nil, nil, @FKey[0], @LNonce[0]), 'EVP_DecryptInit_ex (key)');
@@ -219,10 +235,14 @@ begin
       raise EIAM4DStorageDecryptionException.Create(GetProviderName,
         'Authentication failed (GCM tag mismatch)');
   finally
-    EVP_CIPHER_CTX_free(LCtx);
-    if not LAuthenticated then
-      SecureZero(Result);
-    ERR_clear_error();
+    try
+      EVP_CIPHER_CTX_free(LCtx);
+      if not LAuthenticated then
+        SecureZero(Result);
+      ERR_clear_error();
+    finally
+      TIAM4DOpenSSL.LeaveCalls;
+    end;
   end;
 end;
 

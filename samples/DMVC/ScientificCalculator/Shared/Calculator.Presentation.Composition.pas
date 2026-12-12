@@ -46,6 +46,7 @@ uses
   MVCFramework.Filters,
   MVCFramework.Filters.OpenAPI,
   MVCFramework.OpenAPI3,
+  IAMClient4D.User,
   IAMClient4D.DMVC.Filters,
   Calculator.Application.Ports,
   Calculator.Application.UseCases,
@@ -113,6 +114,11 @@ begin
   // Validates the bearer token (issuer, audience, signature through the realm JWKS)
   LConfig := TIAM4DJWTMiddlewareConfig.Create(Settings.Issuer, Settings.Audience, '');
   LConfig.SSLValidationMode := Settings.SSLValidationMode;
+  // Context.IAMUser (the caller of every protected endpoint): from the access token, or from the
+  // UserInfo endpoint of the realm (with the bearer of the caller, cached 5 minutes) when the token
+  // lacks username, given or family name. A token of no person (client credentials: no openid
+  // scope) is refused by UserInfo: 403
+  LConfig.User.LoadMode := ulmAuto;
   Result := TIAM4DJWTAuthenticator.Create(LConfig);
 
   // Before OpenAPIHTTPFilter: the bearer scheme is added to the document on the way out

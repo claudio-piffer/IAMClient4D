@@ -1,8 +1,10 @@
 # Security reference
 
-JWT validation, signature verifiers, JWKS keys, crypto providers, TLS certificate validation and pinning, HTTP client configuration and the plain HTTP rules of IAMClient4D 3.0. The client flows are in [Core.md](Core.md), token storage in [Storage.md](Storage.md), the DMVC JWT filter (which uses the validator described here) in [DMVC.md](DMVC.md). Changes from 2.x: [MIGRATION_3.0.md](../MIGRATION_3.0.md), sections 2 and 3.3.
+**English** | [Italiano](Security.it.md)
 
-The examples use the sample environment of [Docker/README.md](../../Docker/README.md): issuer `http://localhost:18180/auth/realms/iamclient4d`, audience `api-server`.
+This reference covers the security features of IAMClient4D 3.1, including JWT validation, signature verification, JWKS key management, cryptographic providers, TLS certificate validation and pinning, HTTP client configuration and the rules governing plain HTTP connections. For client authentication flows, see [Core.md](Core.md); for token storage, see [Storage.md](Storage.md). The DMVC JWT filter, which uses the validator described here, is documented in [DMVC.md](DMVC.md). If you are upgrading from 2.x, see sections 2 and 3.3 of [MIGRATION_3.1.md](../MIGRATION_3.1.md).
+
+The examples use the sample environment described in [Docker/README.md](../../Docker/README.md), with `http://localhost:18180/auth/realms/iamclient4d` as the issuer and `api-server` as the audience.
 
 ## Contents
 
@@ -27,43 +29,47 @@ The examples use the sample environment of [Docker/README.md](../../Docker/READM
 
 Units: `IAMClient4D.Security.JWT` (`TIAM4DJWTValidator`), `IAMClient4D.Security.Core` (interfaces).
 
-`TIAM4DJWTValidator` validates a signed JWT (JWS compact serialization): structure, header, signature with a key of the JWKS of the expected issuer, and claims. `ValidateToken` returns `True` with the parsed claims, or raises; it never returns `False`.
+`TIAM4DJWTValidator` validates signed JWTs in JWS compact serialization. It checks the structure, header and claims, and verifies the signature against a key from the expected issuer's JWKS. `ValidateToken` returns `True` together with the parsed claims on success and raises an exception on failure. It never returns `False`.
 
-The issuer is required. Keys are looked up (and discovered) only for the configured issuer, never for the `iss` of the token: with an empty expected issuer every token is refused without network requests.
+An expected issuer must be configured. Key discovery and lookup are performed exclusively for that issuer, never for the `iss` supplied by the token itself. If the expected issuer is empty, the validator rejects every token without making any network requests.
 
 ### Validation steps
 
-In this order; the first failure raises.
+The validator performs the following checks in order, raising an exception as soon as a check fails.
 
 | # | Check | Rule |
 |---|---|---|
-| 1 | Token cache | A token validated before (same SHA-256) returns a copy of its claims and skips every step below. See [Validated token cache](#validated-token-cache). |
+| 1 | Token cache | If the token has already been validated (same SHA-256 hash), the validator returns a copy of the cached claims and skips the remaining steps. See [Validated token cache](#validated-token-cache). |
 | 2 | Expected issuer | Not empty. |
-| 3 | Structure | Exactly 3 parts; each one canonical base64url (alphabet `A-Z a-z 0-9 - _`, no padding, no length 4n+1, unused bits zero). An empty signature is left to the `alg` checks. |
-| 4 | Header and payload | JSON objects. |
-| 5 | `alg` | Present; `none` refused (any case); in the allow-list, exact case-sensitive match (RFC 7515). |
-| 6 | Header `typ` | With `StrictTyp` (default on): present and in the allowed header types (default `JWT`), case-insensitive, `application/` prefix optional. |
-| 7 | `crit` | Present: refused (no extension is supported, RFC 7515 4.1.11). |
+| 3 | Structure | Exactly three parts, each encoded in canonical base64url (alphabet `A-Z a-z 0-9 - _`, no padding, no length of 4n+1, and all unused bits set to zero). Empty signatures are handled by the `alg` checks. |
+| 4 | Header and payload | Both must be JSON objects. Duplicate names in either object, including nested objects, raise `EIAM4DSecurityValidationException` (RFC 7515 4, RFC 7519 4). |
+| 5 | `alg` | Required and must match an entry in the allow-list exactly, including case (RFC 7515). The value `none` is always rejected, regardless of case. |
+| 6 | Header `typ` | When `StrictTyp` is enabled (the default), the header must be present and match an allowed header type (default `JWT`). The comparison is case-insensitive, and the `application/` prefix is optional. |
+| 7 | `crit` | Rejected if present, since no extensions are supported (RFC 7515 4.1.11). |
 | 8 | Payload `typ` | With `SetExpectedTokenType`: a `typ` claim must be a string equal (case-sensitive) to the expected value. A token without `typ` passes. |
-| 9 | `iss` | Present, equal to the expected issuer after removing trailing `/` on both sides; constant-time, case-sensitive. |
-| 10 | Key | From the JWKS provider, for the expected issuer and the `kid` of the header; with a provider that implements `IIAM4DJWKSKeySelector`, only keys of the type of `alg`. No key: `EIAM4DJWKSKeyNotFoundException`. |
+| 9 | `iss` | Required and must match the expected issuer after trailing `/` characters have been removed from both values. The comparison is case-sensitive and constant-time. |
+| 10 | Key | Retrieved from the JWKS provider using the expected issuer and the header's `kid`. If the provider implements `IIAM4DJWKSKeySelector`, only keys compatible with `alg` are considered. If no key is found, the validator raises `EIAM4DJWKSKeyNotFoundException`. |
 | 11 | Key `alg` | When the JWK declares `alg`, it must equal the `alg` of the token (RFC 8725 3.1). |
-| 12 | Signature | Through the signature verifier. Invalid: `EIAM4DJWTSignatureInvalidException`. |
-| 13 | `aud` | When audience validation is on (default): an expected audience must be configured; `aud` present, a non-empty string equal to it, or an array containing it. Other JSON types refused. `ErrorCode` `ecJWTAudienceMismatch`. |
-| 14 | `azp` | With `SetExpectedAzp`: present and equal. Otherwise, with audience validation on and `SetRequireAzpWhenMultipleAud(True)` (default): required when `aud` is an array of more than one value (an array of one value is a single audience). |
+| 12 | Signature | Checked by the signature verifier. An invalid signature raises `EIAM4DJWTSignatureInvalidException`. |
+| 13 | `aud` | When audience validation is enabled (the default), an expected audience must be configured. The `aud` claim must be present, either as a non-empty string matching that audience or as an array containing it. Other JSON types are rejected. `ErrorCode`: `ecJWTAudienceMismatch`. |
+| 14 | `azp` | When `SetExpectedAzp` is used, the claim must be present and match the expected value. Otherwise, if audience validation is enabled and `SetRequireAzpWhenMultipleAud(True)` is set (the default), the claim is required whenever `aud` contains more than one value. An array with a single value counts as a single audience. |
 | 15 | `jti` | With `SetJtiValidation`: present (the replay check is step 19). |
-| 16 | `iat` | With `SetIatMaxAge`: present, not later than now + clock skew, not older than the max age. |
-| 17 | `exp` | Present; refused when `exp <= now - clock skew` (`ErrorCode` `ecJWTExpired`). |
-| 18 | `nbf` | Optional; refused when `now + clock skew < nbf` (`ErrorCode` `ecJWTNotYetValid`). |
-| 19 | `jti` replay | With `SetJtiValidation`: a `jti` already seen is refused. |
+| 16 | `iat` | When `SetIatMaxAge` is used, the claim must be present, no later than the current time plus clock skew, and no older than the configured maximum age. |
+| 17 | `exp` | Required. The token is rejected when `exp <= now - clock skew` (`ErrorCode`: `ecJWTExpired`). |
+| 18 | `nbf` | Optional. The token is rejected when `now + clock skew < nbf` (`ErrorCode`: `ecJWTNotYetValid`). |
+| 19 | `jti` replay | When `SetJtiValidation` is enabled, a previously seen `jti` is rejected. |
 
-`exp`, `nbf` and `iat` must be JSON numbers (NumericDate, a fraction is allowed): a string, a negative value, a value past 9999-12-31 or a non-finite one is refused. `nbf` is rounded up, the others down. The public function `TryGetNumericDateClaim(AClaims, AName, out AValue, ARoundUp)` applies the same rules: `False` when the claim is absent or `null`.
+The `exp`, `nbf` and `iat` claims must be JSON numbers (NumericDate values, which may include a fractional part). Strings, negative values, dates beyond 9999-12-31 and non-finite numbers are rejected. The `nbf` value is rounded up; the other two are rounded down. The public function `TryGetNumericDateClaim(AClaims, AName, out AValue, ARoundUp)` follows the same rules and returns `False` if the claim is missing or `null`.
+
+The `ComputeOIDCTokenHash(AAlg, AValue)` function, defined in the same unit, computes the `at_hash` of an access token using the `alg` of the id_token (OpenID Connect Core 3.1.3.6). It takes the left half of the SHA-256, SHA-384 or SHA-512 hash of the token's octets and encodes it in base64url without padding. The hash algorithm is selected according to the 256, 384 or 512 suffix of `RS`, `PS`, `ES` and `HS` algorithms; any other `alg` raises `ENotSupportedException`.
+
+The validator does not check `at_hash`, because it has no access to the access token itself. The Keycloak client performs this check on the id_token in each token response.
 
 Issuer, audience and `azp` are compared in constant time. `sub` is not checked.
 
 ### Constructors
 
-All take the expected issuer and audience. Without a verifier, a `TUniversalJWTSignatureVerifier` on the compiled crypto provider is created. Without a JWKS provider, the validator creates a `TIAM4DJWKSProvider` of its own with the HTTP configuration given (no sharing between validators).
+All constructors take the expected issuer and audience. If no verifier is supplied, the validator creates a `TUniversalJWTSignatureVerifier` using the crypto provider selected at compile time. If no JWKS provider is supplied, it creates its own `TIAM4DJWKSProvider` using the specified HTTP configuration. This provider is not shared with other validators.
 
 | Parameters after issuer and audience | Verifier | JWKS provider | HTTP configuration |
 |---|---|---|---|
@@ -75,51 +81,51 @@ All take the expected issuer and audience. Without a verifier, a `TUniversalJWTS
 | `AVerifier, AJWKSProvider, AHTTPConfig` | `AVerifier` | `AJWKSProvider` | `AHTTPConfig` |
 | `AJWKSProvider, ASSLValidationMode = svmStrict` | default | `AJWKSProvider` | 30 s / 60 s |
 
-A `nil` custom verifier raises `EIAM4DSecurityValidationException`. The HTTP configuration is used only by the JWKS provider the validator creates.
+Passing `nil` as a custom verifier raises `EIAM4DSecurityValidationException`. The HTTP configuration applies only to a JWKS provider created by the validator itself.
 
-`TIAM4DJWTValidator` is a `TInterfacedObject` and `ValidateToken` is not public on the class: keep an `IIAM4DJWTValidator` reference, which also owns the object, and call `ValidateToken` through it. The `Set*` methods are public on the class.
+`TIAM4DJWTValidator` inherits from `TInterfacedObject`, and `ValidateToken` is not a public method of the class. Keep an `IIAM4DJWTValidator` reference to manage the lifetime of the object and call `ValidateToken` through that interface. The `Set*` methods remain public on the class.
 
 ### Configuration
 
-Defaults are those of a validator created directly. The Keycloak client (id_token) and the DMVC filter change some of them: see the notes below the table.
+The following defaults apply when a validator is created directly. The Keycloak client (for id_token validation) and the DMVC filter override some of these settings, as described below the table.
 
 | Method | Default | Effect |
 |---|---|---|
-| `ClockSkewSeconds` (property of `IIAM4DJWTValidator`) | 5 | Tolerance on `exp`, `nbf`, `iat` and the `jti` retention. 0 to 300; outside: `EIAM4DSecurityValidationException`. |
-| `SetAllowedAlgs(AAlgs)` | the algorithms of the verifier (`GetSupportedAlgorithms` of the crypto provider) | Allow-list, exact case-sensitive names. An empty list refuses every token. `none` is refused anyway; HS* is never supported by a verifier. |
+| `ClockSkewSeconds` (property of `IIAM4DJWTValidator`) | 5 | Clock tolerance for `exp`, `nbf`, `iat` and `jti` retention. Accepts values from 0 to 300; values outside this range raise `EIAM4DSecurityValidationException`. |
+| `SetAllowedAlgs(AAlgs)` | the algorithms of the verifier (`GetSupportedAlgorithms` of the crypto provider) | Allow-list of exact, case-sensitive algorithm names. An empty list rejects every token. `none` is always rejected, and HS* algorithms are not supported by any verifier. |
 | `SetStrictTyp(AValue)` | `True` | Checks the header `typ` (step 6). `False` skips the check. |
-| `SetAllowedHeaderTypes(ATypes)` | `['JWT']` | Header `typ` values accepted with `StrictTyp`. `['JWT', 'at+jwt']` also accepts RFC 9068 access tokens (Keycloak client option "Use 'at+jwt' as access token header type"); `['at+jwt']` only those. Keep `['JWT']` for ID tokens. Empty list or empty value: `EArgumentException`. |
-| `SetExpectedTokenType(AValue)` | `''` (not checked) | Expected payload `typ` (RFC 8725 3.11): Keycloak writes `Bearer` in access tokens, `ID` in ID tokens. Keeps an ID token from being accepted as an access token. |
+| `SetAllowedHeaderTypes(ATypes)` | `['JWT']` | Header `typ` values accepted when `StrictTyp` is enabled. `['JWT', 'at+jwt']` also accepts RFC 9068 access tokens (Keycloak client option "Use 'at+jwt' as access token header type"); `['at+jwt']` accepts only those tokens. Keep `['JWT']` for ID tokens. An empty list or an empty value raises `EArgumentException`. |
+| `SetExpectedTokenType(AValue)` | `''` (not checked) | Expected payload `typ` (RFC 8725 3.11). Keycloak uses `Bearer` for access tokens and `ID` for ID tokens. This check prevents an ID token from being accepted as an access token. |
 | `SetAudienceValidationEnabled(AValue)` | `True` | Checks `aud` (step 13). Disable only for token profiles without a usable `aud`. Also on `IIAM4DJWTValidatorConfigurable`. |
 | `SetExpectedAzp(AValue)` | `''` (not checked) | Expected `azp` (step 14). |
 | `SetRequireAzpWhenMultipleAud(AValue)` | `True` | `azp` required when `aud` has several values (OIDC Core). Ignored with audience validation off. |
-| `SetJtiValidation(AEnabled, ATTLSeconds = 3600)` | off | Replay check: a token is accepted once, also by parallel requests (check and registration are one atomic step). A `jti` is remembered until `exp` + clock skew, and at least `ATTLSeconds`. TTL 0 to 86400, otherwise `EIAM4DSecurityValidationException`. Past 100000 remembered `jti` values every token is refused. Disabling it clears the remembered values. The token cache is not used while it is on. |
+| `SetJtiValidation(AEnabled, ATTLSeconds = 3600)` | off | Enables replay protection: a token can be accepted only once, even across concurrent requests, because checking and recording its identifier is atomic. A `jti` is retained until `exp` plus clock skew, and for at least `ATTLSeconds`. The TTL must be between 0 and 86400 seconds; otherwise, `EIAM4DSecurityValidationException` is raised. Once the number of remembered `jti` values exceeds 100000, every token is rejected. Disabling the check clears these values. The validated token cache is bypassed while replay protection is enabled. |
 | `ClearJtiCache` | | Forgets the remembered `jti` values. |
 | `SetIatMaxAge(AMaxAgeSeconds)` | 0 (off) | Maximum token age from `iat`. Negative: `EIAM4DSecurityValidationException`. |
 | `SetTokenCacheEnabled(AValue)` | `True` | Validated token cache. `False` clears it. |
 | `SetMaxTokenCacheEntries(AValue)` | 10000 | At least 1. |
-| `SetTokenCacheCleanupInterval(AValue)` | 60 s | Interval of the removal of expired entries. At least 1. |
-| `SetTokenCachePreExpiryBuffer(AValue)` | 30 s | A cached token stops being a hit this many seconds before `exp`. At least 0. |
-| `ClearTokenCache` | | Empties the token cache. |
+| `SetTokenCacheCleanupInterval(AValue)` | 60 s | Interval between removals of expired entries. Minimum 1. |
+| `SetTokenCachePreExpiryBuffer(AValue)` | 30 s | A cached token stops producing cache hits this many seconds before `exp`. Minimum 0. |
+| `ClearTokenCache` | | Clears the token cache. Validations already in progress when the cache is cleared do not add their results to it. |
 
 Every policy setter (clock skew, algorithms, header and payload types, audience, `azp`, `jti`, `iat` max age, pre-expiry buffer) clears the token cache.
 
-Configure the validator before the first validation: the setters are not synchronized with `ValidateToken`. `ValidateToken` is safe for concurrent calls (the signature verifier and the JWKS provider are shared across threads).
+The setters are synchronised with `ValidateToken`. Each validation uses a snapshot of the policy taken at the beginning of the call. If a setter changes the policy during validation, a token accepted under the previous policy is not added to the cache. However, the setter does not interrupt validations already in progress; they finish under the old policy. If this distinction matters, configure the validator before validating the first token. `ValidateToken` supports concurrent calls, sharing the signature verifier and JWKS provider across threads.
 
-Settings applied by the library:
+The library applies the following settings in its own components:
 
-- Keycloak client, id_token: clock skew 300 s, `SetIatMaxAge(300 + max(response timeout in s, 60))`, token cache off, expected token type `ID`, audience = client ID, issuer = the one of the discovery document.
-- DMVC filter: clock skew 60 s, expected token type `Bearer`, header types `['JWT', 'at+jwt']` (see [DMVC.md](DMVC.md)).
+- **Keycloak client (id_token):** a clock skew of 300 s, `SetIatMaxAge(300 + max(response timeout in s, 60))`, token caching disabled, expected token type `ID`, the client ID as the audience, and the issuer from the discovery document. After validation, the client checks `azp` and, if present, verifies `at_hash` against the access token from the same response (`ecAccessTokenHashMismatch`). The `c_hash` and `s_hash` claims belong to the hybrid flow, which the library does not use (the code flow receives neither the code nor the state in the id_token).
+- **DMVC filter:** clock skew 60 s, expected token type `Bearer`, header types `['JWT', 'at+jwt']` (see [DMVC.md](DMVC.md)).
 
 ### Validated token cache
 
-On by default, keyed by the SHA-256 of the token. A hit takes only a shared lock (`TLightweightMREW`) and returns a copy of the parsed claims. An entry is a hit until the earliest of:
+The cache is enabled by default and uses the SHA-256 hash of the token as its key. A cache hit requires only a shared lock (`TLightweightMREW`) and returns a copy of the parsed claims. An entry remains eligible for a cache hit until the earliest of the following limits:
 
 - `exp` minus the pre-expiry buffer (30 s);
 - `iat` plus the max age, when `SetIatMaxAge` is set;
-- 300 seconds after the token was added: then it is validated again, so a key removed from the JWKS stops being accepted.
+- 300 seconds after the token was added to the cache. At that point, the token must be validated again, allowing the validator to stop accepting signatures from keys removed from the JWKS.
 
-A token without `exp` is not cached. When the cache is full, expired entries are dropped, then one eighth of the entries, least recently used first.
+Tokens without `exp` are not cached. When the cache is full, expired entries are removed first, followed by one eighth of the remaining entries in least-recently-used order.
 
 ### Example
 
@@ -154,7 +160,7 @@ begin
 end;
 ```
 
-A real server creates the validator once and shares it; one validator per call refetches the JWKS every time.
+In a real server application, create the validator once and share it across requests. Creating a new validator for every call causes the JWKS to be fetched again each time.
 
 ### Interfaces
 
@@ -170,7 +176,7 @@ Unit `IAMClient4D.Security.Core`.
 
 ### Factory
 
-Unit `IAMClient4D.Security.JWT.Factory`. `TIAM4DJWTValidatorFactory.CreateValidator` has 11 overloads that return an `IIAM4DJWTValidator`; each call creates a new validator. After issuer and audience they take, in this order, an optional crypto provider (`IIAM4DCryptoProvider`) or provider type (`TIAM4DCryptoProviderType`), an optional JWKS provider, and either an SSL validation mode (default `svmStrict`, 30 s / 60 s timeouts) or a `TIAM4DHTTPClientConfig`. `cpDefault` is the compiled provider; `cpCustom` raises `EArgumentException` (pass the provider instance instead).
+`TIAM4DJWTValidatorFactory.CreateValidator`, defined in `IAMClient4D.Security.JWT.Factory`, provides 11 overloads returning an `IIAM4DJWTValidator`. Each call creates a new validator. After the issuer and audience, the overloads accept, in order, an optional crypto provider (`IIAM4DCryptoProvider`) or provider type (`TIAM4DCryptoProviderType`), an optional JWKS provider, and either an SSL validation mode (default `svmStrict`, with 30 s connection and 60 s response timeouts) or a `TIAM4DHTTPClientConfig`. The `cpDefault` value selects the provider compiled into the library. Using `cpCustom` raises `EArgumentException`; pass a provider instance instead. This value is deprecated and will be removed in 4.0.0.
 
 <!-- snippet ver=3.0 kind=body ctx=jwt,security uses=IAMClient4D.Security.JWT.Factory,IAMClient4D.Security.JWT.JWKS -->
 ```delphi
@@ -181,40 +187,44 @@ var LValidator: IIAM4DJWTValidator := TIAM4DJWTValidatorFactory.CreateValidator(
 (LValidator as IIAM4DJWTValidatorConfigurable).SetExpectedAzp('iam4d-sample-service');
 ```
 
-The factory returns the interface only: header and payload types, `jti`, `iat` and cache settings need a `TIAM4DJWTValidator` created directly.
+The factory exposes only the interface. To configure header and payload types, `jti` validation, `iat` limits or cache settings, create a `TIAM4DJWTValidator` directly.
 
 ### Exceptions
 
-Unit `IAMClient4D.Exceptions` (and `IAMClient4D.Security.JWT.JWKS`). All descend from `EIAM4DSecurityValidationException`: a single `on E: EIAM4DSecurityValidationException` catches every refusal. Any other exception raised during validation is wrapped in an `EIAM4DSecurityValidationException` ("General error during JWT validation").
+The exceptions are defined in `IAMClient4D.Exceptions` (and `IAMClient4D.Security.JWT.JWKS`). They all inherit from `EIAM4DSecurityValidationException`, so a single `on E: EIAM4DSecurityValidationException` handler can catch every validation failure. Any other exception raised during validation is wrapped in an `EIAM4DSecurityValidationException` with the message "General error during JWT validation".
 
 | Exception | Raised when |
 |---|---|
 | `EIAM4DJWTIssuerMismatchException` | `iss` is not the expected issuer |
-| `EIAM4DJWKSKeyNotFoundException` | no signing key with the `kid` (and the type of `alg`) in the JWKS of the issuer |
-| `EIAM4DJWTSignatureInvalidException` | the signature does not verify (also an RSA key below `MinModulusBits`) |
-| `EIAM4DJWKSUnavailableException` | discovery or JWKS endpoint unreachable, failing or invalid, and no cached key usable. Not a token error: a server answers 503, not 401. `RetryAfterSeconds`: when the provider contacts the identity provider again (0 = unknown). |
+| `EIAM4DJWKSKeyNotFoundException` | no signing key with the `kid` (and the type of `alg`) in the JWKS of the issuer; keys the verifiers cannot use are skipped, an RSA key below `MinModulusBits` too |
+| `EIAM4DJWTSignatureInvalidException` | the signature does not verify (also an RSA key below `MinModulusBits` set with `SetManualKey`) |
+| `EIAM4DJWKSUnavailableException` | The discovery or JWKS endpoint is unreachable, returns an error or supplies invalid data, and no usable cached key is available. This is not a token error: a server should respond with 503 rather than 401. `RetryAfterSeconds` indicates how many seconds remain before the provider contacts the identity provider again (0 means on the next request, or unknown). |
 | `EIAM4DSecurityValidationException` | every other check |
 
 ## Signature verifiers
 
-Units `IAMClient4D.Security.JWT.Verifiers.*`. All implement `IIAM4DJWTSignatureVerifier`, are stateless, and are safe for concurrent use when the crypto provider is. Algorithm names are case-sensitive. Each has a constructor without arguments (compiled crypto provider) and one with an `IIAM4DCryptoProvider`. `Verify` returns `False` for a bad key or signature.
+The signature verifiers are defined in the `IAMClient4D.Security.JWT.Verifiers.*` units. They all implement `IIAM4DJWTSignatureVerifier`, are stateless and support concurrent use provided that their crypto provider does too. Algorithm names are case-sensitive. Each verifier has a parameterless constructor that uses the compiled crypto provider, as well as a constructor accepting an `IIAM4DCryptoProvider`. `Verify` returns `False` if the key or signature is invalid.
+
+Key parameters are read through `TIAM4DJWKReader` (unit `IAMClient4D.Security.Core`). The `kty` value must be a case-sensitive JSON string identifying the key type, while `n`, `e`, `x` and `y` must be JSON strings encoded in canonical base64url, following the same rules as the token parts (alphabet `A-Z a-z 0-9 - _`, no padding, no length of 4n+1, and unused bits set to zero). Keys that do not meet these requirements cannot verify a signature.
+
+The verifiers use `TryGetRSAPublicKey`, which additionally calls `TIAM4DRSAPublicKey.IsValid`, and `TryGetECPublicKey`, which checks the `crv` of the algorithm and the coordinate sizes of `x` and `y` (`ECCoordinateSize`). `IsUsablePublicKey` returns `True` if the key can be used by one of the verifiers (for EC keys, on their declared `crv`). The JWKS provider uses this rule when selecting keys.
 
 | Class (unit) | Algorithms | Rules |
 |---|---|---|
 | `TUniversalJWTSignatureVerifier` (`.Universal`) | RS*, PS*, ES* | Dispatches to the three below. An `alg` that is not RS/PS/ES 256/384/512, or not supported by the provider (`SupportsAlgorithm`), raises `EIAM4DSecurityValidationException` with the provider name and its algorithms. `GetSupportedAlgorithms` = those of the provider. Property `CryptoProvider`. |
-| `TRSAJWTSignatureVerifier` (`.RSA`) | RS256, RS384, RS512 | JWK `n` and `e`; key checked with `TIAM4DRSAPublicKey.IsValid`; leading zero bytes of `n` ignored; signature exactly as long as the modulus. Builds the EMSA-PKCS1-v1_5 encoding and passes it to `RSAVerifyPKCS1`. |
+| `TRSAJWTSignatureVerifier` (`.RSA`) | RS256, RS384, RS512 | JWK `kty` `RSA`, `n` and `e`; key checked with `TIAM4DRSAPublicKey.IsValid`; leading zero bytes of `n` ignored; signature exactly as long as the modulus. Builds the EMSA-PKCS1-v1_5 encoding and passes it to `RSAVerifyPKCS1`. |
 | `TRSAPSSJWTSignatureVerifier` (`.RSAPSS`) | PS256, PS384, PS512 | Same key and length checks; `RSAVerifyPSS` with MGF1, salt length = hash length (32, 48, 64). |
 | `TECDSAJWTSignatureVerifier` (`.ECDSA`) | ES256, ES384, ES512 | JWK `kty` `EC` and `crv` of the algorithm (P-256, P-384, P-521), `x` and `y` of the full coordinate size (32, 48, 66 bytes); signature raw `R || S` (64, 96, 132 bytes), not DER. A provider implementing `IIAM4DECDSAMessageVerifier` receives the signing input; the others receive its digest through `ECDSAVerify`. |
 
 ### RSA key rules
 
-`TIAM4DRSAPublicKey` (unit `IAMClient4D.Security.Crypto.Interfaces`), applied by the verifiers and by every built-in provider. `IsValid(AModulus, AExponent)` is `True` when:
+The RSA key requirements are implemented by `TIAM4DRSAPublicKey` (unit `IAMClient4D.Security.Crypto.Interfaces`) and enforced by the verifiers and every built-in crypto provider. `IsValid(AModulus, AExponent)` returns `True` when all the following conditions are met:
 
 - `n` is odd, from `MinModulusBits` to 16384 bits (`MAX_MODULUS_BITS`);
 - `e` is odd, 3 <= e < n;
 - `e` is at most 64 bits when `n` exceeds 3072 bits.
 
-`MinModulusBits` (class property, process-wide) defaults to 2048 (RFC 7518 3.3 and 4.2). It accepts 1024 to 16384; other values raise `EArgumentOutOfRangeException`. Set it at startup, before tokens are validated, and only for a legacy identity provider:
+The process-wide class property `MinModulusBits` defaults to 2048 (RFC 7518 3.3 and 4.2). It accepts values between 1024 and 16384; values outside this range raise `EArgumentOutOfRangeException`. Set it at startup, before validating any tokens. Lower the minimum only when compatibility with a legacy identity provider requires it:
 
 <!-- snippet ver=3.0 kind=body ctx=jwt uses=IAMClient4D.Security.Crypto.Interfaces -->
 ```delphi
@@ -225,52 +235,55 @@ Other members: `Stripped` (value without leading zero bytes), `ModulusSize` (k i
 
 ## JWKS provider
 
-Unit `IAMClient4D.Security.JWT.JWKS`. `TIAM4DJWKSProvider` implements `IIAM4DJWKSProvider` and `IIAM4DJWKSKeySelector`. It serves several issuers.
+`TIAM4DJWKSProvider`, defined in `IAMClient4D.Security.JWT.JWKS`, implements both `IIAM4DJWKSProvider` and `IIAM4DJWKSKeySelector`. A single provider can manage keys for multiple issuers.
 
 ### Key lookup
 
-- **Discovery**: `<issuer>/.well-known/openid-configuration`. The document must carry the requested `issuer` (OpenID Connect Discovery 1.0 4.3, trailing `/` ignored) and a `jwks_uri`. The `jwks_uri` of each issuer is cached; it is discovered again after the cache TTL or a failed JWKS fetch.
-- **`SetJWKSUri(AIssuer, AJWKSUri)`**: keys fetched from `AJWKSUri` without discovery (identity providers without discovery, or a JWKS reachable at another address). An empty `AJWKSUri` goes back to discovery. Kept by `ClearCache`. Empty issuer: `EIAM4DSecurityValidationException`.
-- **`jwks_uri` scheme**: must be `http://` or `https://`, and `https://` when the issuer is `https://`. This applies to the discovered value and to `SetJWKSUri`; otherwise `EIAM4DSecurityValidationException` (raised as `EIAM4DJWKSUnavailableException` during discovery).
-- **Signing keys only**: `kty` `RSA` or `EC`, `use` absent or `sig`, `key_ops` absent or containing `verify` (RFC 7517 4.2, 4.3).
-- **Selection**: the first signing key with the `kid` of the token and, through `GetPublicKeyForAlg`, of the key type of `alg`. A token without `kid` gets the first matching key.
-- **Manual keys**: `SetManualKey(AIssuer, AKeyId, AJWK)` stores a copy that takes precedence over the fetched keys for that issuer and `kid` (tests, static configuration). `GetPublicKeyForAlg` returns manual keys as they are.
+- **Discovery:** the provider reads `<issuer>/.well-known/openid-configuration`. The document must contain the requested `issuer` (OpenID Connect Discovery 1.0 4.3, ignoring trailing `/` characters) and a `jwks_uri`. The provider caches the `jwks_uri` for each issuer and performs discovery again when the cache TTL expires or a JWKS fetch fails.
+- **`SetJWKSUri(AIssuer, AJWKSUri)`:** retrieves keys directly from `AJWKSUri`, bypassing discovery. This is useful for identity providers without discovery support or when their JWKS is available at a different address. An empty `AJWKSUri` restores discovery. The setting is retained by `ClearCache`. An empty issuer raises `EIAM4DSecurityValidationException`.
+- **`jwks_uri` scheme:** must be `http://` or `https://`, and `https://` when the issuer is `https://`. This applies to the discovered value and to `SetJWKSUri`; otherwise `EIAM4DSecurityValidationException` (raised as `EIAM4DJWKSUnavailableException` during discovery).
+- **Signing keys only:** the provider caches only keys that the signature verifiers can use (`TIAM4DJWKReader.IsUsablePublicKey`: RSA keys with `n` and `e` accepted by `TIAM4DRSAPublicKey.IsValid`, or EC keys on P-256, P-384 or P-521 with `x` and `y`). The `use` field must be absent or equal to `sig`, and `key_ops` must be absent or contain `verify` (RFC 7517 4.2, 4.3). Other keys are ignored, so an incomplete key appearing earlier in the JWKS cannot prevent a subsequent valid key from being found.
+- **Selection:** the provider returns the first signing key matching the token's `kid` and, when `GetPublicKeyForAlg` is used, the key type required by `alg`. If the token has no `kid`, the first matching key is returned.
+- **Manual keys:** `SetManualKey(AIssuer, AKeyId, AJWK)` stores a copy of the supplied JWK, which takes precedence over fetched keys for that issuer and `kid`. This is useful for tests and static configurations. `GetPublicKeyForAlg` returns manual keys as supplied.
 
 ### Cache and refresh
 
 | Behaviour | Default | Setter |
 |---|---|---|
 | Key cache TTL | 3600 s | `SetCacheTTL(ASeconds)`, >= 0 |
-| Cached keys, least recently used dropped | 100 | `SetMaxCachedKeys(ACount)`, >= 1 |
+| Maximum number of cached keys across all issuers. The least recently used keys are evicted first. Each key counts once, regardless of whether it is looked up with or without `kid`. An evicted key is restored only at the next refresh of its issuer, subject to the refresh interval. Set the limit high enough to hold the keys of all issuers. | 100 | `SetMaxCachedKeys(ACount)`, >= 1 |
 | Minimum interval between two refreshes of one issuer | 30 s | `SetMinRefreshIntervalSeconds(ASeconds)`, >= 0 (0 disables the limit: not recommended) |
 | Negative `kid` cache TTL | 60 s | `SetNegativeKidTTLSeconds(ASeconds)`, >= 0 |
 | Negative `kid` cache size (expired, then oldest dropped) | 1000 | `SetMaxNegativeKidEntries(ACount)`, >= 1 |
 
 Out-of-range values raise `EIAM4DSecurityValidationException`.
 
-- **Unknown `kid`** (key rotation): refreshes the JWKS of the issuer, at most once per interval. Within the interval the token is refused without network requests, and a failed refresh is not retried.
-- **Single flight**: one refresh per issuer at a time; concurrent callers wait for it or use the keys already cached.
-- **Replacement**: a refresh replaces the whole key set of the issuer. A key no longer published stops validating when the refresh ends.
-- **Stale while revalidate**: a cached key past its TTL is returned at once and the JWKS is refreshed on a background thread (one per issuer, at most once per interval). A provider not held through an interface reference refreshes inside the request instead.
-- **Identity provider down**: expired keys stay usable up to 24 hours past the TTL. With no usable key: `EIAM4DJWKSUnavailableException`.
-- **HTTP**: one `THTTPClient` per provider, shared by all issuers, created by `TIAM4DHTTPClientFactory` (no redirects). Requests are not serialized. Each request ends within the response timeout; network errors, 429 and transient 5xx are retried, a timeout or a certificate error is not (`GetWithRetry`, at most 3 attempts).
+- **Unknown `kid` (key rotation):** an unknown key identifier triggers a JWKS refresh for the issuer, subject to the minimum refresh interval following a successful refresh, or the backoff described below following a failed one. During the interval after a successful refresh, tokens with unknown keys are rejected without further network requests.
+- **Single flight:** only one refresh per issuer runs at a time. Concurrent callers either wait for that refresh or use keys already in the cache.
+- **Replacement:** a refresh replaces the issuer's entire key set. Once the refresh completes, keys that are no longer published can no longer be used to validate signatures.
+- **Stale while revalidate:** when a cached key has passed its TTL, it is returned immediately while a background thread refreshes the JWKS. Only one refresh per issuer runs at a time, subject to the refresh interval after success and the backoff after failure. If the provider is not held through an interface reference, the refresh runs synchronously within the request instead. If the background thread cannot be started, the cached key is still returned and another refresh is attempted after the backoff.
+- **Identity provider unavailable:** expired keys remain usable for up to 24 hours beyond their TTL. If no usable key is available, the provider raises `EIAM4DJWKSUnavailableException`.
+- **Backoff after a failed refresh:** consecutive failures delay the next attempt for that issuer by 1, 2, 4... seconds, or by the server's `Retry-After` value if it is longer. Both delays are capped at the refresh interval. Setting the interval to 0 allows another attempt on the next request. After a timeout, the provider waits for the full refresh interval, since each refresh can block waiting requests for up to the timeout. A successful refresh resets the backoff sequence. Until the next attempt is due, requests use cached keys (including expired ones) or immediately receive `EIAM4DJWKSUnavailableException`, with the remaining delay in `RetryAfterSeconds`. Background refreshes follow the same rules.
 
-Other members: `ClearCache` (keys, negative cache, discovery results and refresh intervals; manual keys and `SetJWKSUri` kept), `TryPrefetch(AIssuer)` (fills the cache, never raises), `NegativeKidCacheCount` (diagnostics), `SetSSLValidationMode(AMode)`.
+  The provider retains refresh state (last refresh, backoff and discovered JWKS URI) for up to 100 issuers. Beyond this limit, it discards the state of the least recently refreshed issuer that is not currently being refreshed. A subsequent request requiring that issuer's JWKS triggers an immediate refresh, even if its previous interval or backoff would not yet have elapsed.
+- **HTTP:** each refresh uses a separate `THTTPClient` created by `TIAM4DHTTPClientFactory`, with redirects disabled. Requests are not serialised. Each request is subject to the response timeout; network errors, 429 responses and transient 5xx responses are retried, but timeouts and certificate errors are not (`GetWithRetry`, at most three attempts). A `Retry-After` of one second or more causes the refresh to fail immediately (`EIAM4DJWKSUnavailableException`) rather than holding up other requests waiting for that issuer's keys. Discovery and JWKS responses exceeding 1 MiB (`IAM4D_METADATA_MAX_RESPONSE_BYTES`) are rejected regardless of status, without retrying, and their downloads are stopped (on macOS, iOS and Android, error responses are read to the end and their bytes discarded). This also raises `EIAM4DJWKSUnavailableException`. The same size limit applies to discovery in the Keycloak client and `TIAM4DUserInfoClient`.
 
-Thread safety: all public methods are thread-safe (`TLightweightMREW` for the caches).
+Other members include `ClearCache` (clears keys, the negative cache, discovery results and refresh intervals, but retains manual keys and settings supplied through `SetJWKSUri`), `TryPrefetch(AIssuer)` (populates the cache without raising exceptions), `NegativeKidCacheCount` and `CachedKeyCount` (for diagnostics), and `SetSSLValidationMode(AMode)`.
+
+All public methods are thread-safe. The caches are protected by `TLightweightMREW`.
 
 ### Constructors and instances
 
 | Constructor | HTTP configuration | TLS validator |
 |---|---|---|
 | `Create(AHTTPConfig)` | `AHTTPConfig` | own, in the mode of `AHTTPConfig` |
-| `Create(AHTTPConfig, ASSLValidator)` | `AHTTPConfig` | `ASSLValidator`, shared with the caller (its pinned keys apply; `SetSSLValidationMode` changes its mode). `nil`: `EArgumentNilException`. |
+| `Create(AHTTPConfig, ASSLValidator, AHoldSSLMode = True)` | `AHTTPConfig` | `ASSLValidator`, shared with the caller (its pinned keys apply); its mode is held while the provider lives (see `IIAM4DSSLCertificateValidator`), and `SetSSLValidationMode` changes it only when no other component holds it. `AHoldSSLMode` False: the caller already holds the mode of `ASSLValidator` (the Keycloak client for the provider of its id_token validator), the provider neither sets nor holds it, and `SetSSLValidationMode` changes only the mode of its downloads (with a validator of another implementation, the certificates of these downloads are refused while the validator's mode differs from theirs); a validator in a mode other than the one of `AHTTPConfig` raises `EIAM4DInvalidConfigurationException`. The provider downloads its keys in its own mode (the one of `AHTTPConfig`, or of its last `SetSSLValidationMode`), whatever the current mode of the validator: when the caller changes the mode of the shared validator, the provider does not follow it. `nil`: `EArgumentNilException`. |
 | `Create(ASSLValidationMode = svmStrict)` | 10 s connection, 10 s response | own |
 
 - `GetInstance` / `ReleaseInstance`: a process-wide instance created with `Create` (strict, 10 s / 10 s).
-- `TIAM4DSharedJWKSProviders`: one provider per HTTP configuration (SSL mode and timeouts), used by the Keycloak clients without pinned keys, so a host that creates a client per login reuses the keys already fetched. `Acquire(AHTTPConfig, AIssuer, AJWKSUri)` (`nil` when disabled), `Clear`, `Count`, `Enabled` (default `True`; `False` drops the shared providers). A client with pinned keys uses a provider of its own, with its validator. Thread-safe.
+- `TIAM4DSharedJWKSProviders` maintains one provider per HTTP configuration (SSL mode and timeouts). Keycloak clients that have neither pinned keys nor a custom validator supplied through `WithSSLValidator` use these shared providers, allowing applications that create a client for each login to reuse previously fetched keys. Members: `Acquire(AHTTPConfig, AIssuer, AJWKSUri)` (returns `nil` when sharing is disabled), `Clear`, `Count` and `Enabled` (defaults to `True`; setting it to `False` releases the shared providers). Clients with pinned keys or a validator supplied through `WithSSLValidator` instead use a dedicated JWKS provider with their own validator. All members are thread-safe.
 
-Hold a provider you create through an `IIAM4DJWKSProvider` reference: it is reference-counted, and the background refresh needs it.
+Keep an `IIAM4DJWKSProvider` reference to any provider you create. The provider is reference-counted, and background refreshes rely on that reference to manage its lifetime.
 
 <!-- snippet ver=3.0 kind=body ctx=jwt,security uses=IAMClient4D.Security.JWT.JWKS -->
 ```delphi
@@ -290,15 +303,15 @@ var LAppValidator: IIAM4DJWTValidator := TIAM4DJWTValidator.Create(CIssuer, 'iam
 
 Unit `IAMClient4D.Security.Crypto.Interfaces` (contracts), `IAMClient4D.Security.Crypto.Factory` (selection).
 
-The provider is chosen at compile time in `src/IAMClient4D.Config.inc`, or with the same symbol in the project defines. Exactly one is compiled; the units of the others compile as empty stubs.
+Select the crypto provider at compile time in `src/IAMClient4D.Config.inc`, or define the corresponding symbol in the project settings. Exactly one provider is compiled into the library; the units for the other providers compile as empty stubs.
 
 | Symbol | Derived define | JWT signatures (unit) | Token storage (unit) | Requirements |
 |---|---|---|---|---|
 | none (default) | `IAM4D_CRYPTO_LOCKBOX3` | LockBox3: `IAMClient4D.Security.Crypto.LockBox3` | AES-256-CBC + HMAC-SHA256: `IAMClient4D.Storage.Crypto.LockBox3` | LockBox3, shipped in `src/Lib/LockBox3` |
-| `IAM4D_TMS` | `IAM4D_CRYPTO_TMS` | TMS Cryptography Pack: `IAMClient4D.Security.Crypto.TMS` | AES-256-GCM: `IAMClient4D.Storage.Crypto.TMS` | TMS Cryptography Pack sources in the search path (commercial license) |
-| `IAM4D_TAURUSTLS` | `IAM4D_CRYPTO_TAURUSTLS` | OpenSSL through TaurusTLS: `IAMClient4D.Security.Crypto.TaurusTLS`, `IAMClient4D.Crypto.TaurusTLS.Common` | AES-256-GCM: `IAMClient4D.Storage.Crypto.TaurusTLS` | `src\Lib\TaurusTLS\Source` in the search path (Indy of Delphi), OpenSSL 3.0 or later deployed |
+| `IAM4D_TMS` | `IAM4D_CRYPTO_TMS` | TMS Cryptography Pack: `IAMClient4D.Security.Crypto.TMS` | AES-256-GCM: `IAMClient4D.Storage.Crypto.TMS` | TMS Cryptography Pack 1.5.1 or later in the search path (commercial license) |
+| `IAM4D_TAURUSTLS` | `IAM4D_CRYPTO_TAURUSTLS` | OpenSSL through TaurusTLS: `IAMClient4D.Security.Crypto.TaurusTLS`, `IAMClient4D.Crypto.TaurusTLS.Common` | AES-256-GCM: `IAMClient4D.Storage.Crypto.TaurusTLS` | the TaurusTLS `Source` folder in the search path (Indy of Delphi; tested with TaurusTLS 1.1), OpenSSL 3.0 or later deployed |
 
-Both `IAM4D_TMS` and `IAM4D_TAURUSTLS`: fatal compilation error. To enable one, remove the dot in `{.$DEFINE IAM4D_TMS}` or `{.$DEFINE IAM4D_TAURUSTLS}`, then rebuild everything. `src/Lib/TaurusTLS` is a git submodule: `git submodule update --init src/Lib/TaurusTLS`.
+Defining both `IAM4D_TMS` and `IAM4D_TAURUSTLS` causes a fatal compilation error. To enable either provider, remove the dot from `{.$DEFINE IAM4D_TMS}` or `{.$DEFINE IAM4D_TAURUSTLS}`, then rebuild the project and its dependencies. TaurusTLS is not bundled with the library: clone it separately or initialise the optional submodule with `git submodule update --init src/Lib/TaurusTLS`.
 
 | Algorithms | LockBox3 | TMS | TaurusTLS |
 |---|---|---|---|
@@ -307,16 +320,16 @@ Both `IAM4D_TMS` and `IAM4D_TAURUSTLS`: fatal compilation error. To enable one, 
 | ES256, ES384, ES512 | no | yes | yes |
 | `GetProviderName` | `LockBox3` | `TMS Cryptography Pack` | `TaurusTLS (OpenSSL)` |
 
-- RSA keys from `MinModulusBits` to 16384 bits for every provider; TMS verifies moduli up to 8192 bits, larger valid keys fail verification.
-- With LockBox3, ES* tokens are refused as unsupported (and ES* is not in the default allow-list); `ECDSAVerify` raises `EIAM4DCryptoNotSupportedException`.
-- TMS verifies ECDSA only over the message (`IIAM4DECDSAMessageVerifier`); `ECDSAVerify` over a precomputed digest raises `EIAM4DCryptoNotSupportedException`.
-- All three providers are safe for concurrent use. LockBox3 and TMS create their objects per call.
+- All providers accept RSA keys from `MinModulusBits` up to 16384 bits. TMS supports verification with moduli of up to 8192 bits; verification fails for larger keys even if they otherwise meet the key requirements.
+- LockBox3 rejects ES* tokens as unsupported (ES* algorithms are excluded from its default allow-list). Calling `ECDSAVerify` raises `EIAM4DCryptoNotSupportedException`.
+- TMS supports ECDSA verification only over the original message (`IIAM4DECDSAMessageVerifier`). Calling `ECDSAVerify` with a precomputed digest raises `EIAM4DCryptoNotSupportedException`.
+- All three providers support concurrent use. LockBox3 and TMS create their cryptographic objects separately for each call.
 
-`TIAM4DCryptoProviderFactory.CreateProvider(AType = cpDefault)` returns a new compiled provider; `cpCustom` raises `EArgumentException`. `GetDefaultProviderName` gives the name above.
+`TIAM4DCryptoProviderFactory.CreateProvider(AType = cpDefault)` returns a new instance of the compiled provider. The `cpCustom` value raises `EArgumentException` (it is deprecated and will be removed in 4.0.0; pass the provider instance instead). `GetDefaultProviderName` returns the provider name listed above.
 
 ### Custom provider
 
-Implement `IIAM4DCryptoProvider` and pass it to `TUniversalJWTSignatureVerifier.Create(AProvider)` or to a `CreateValidator` overload. It must be safe for concurrent use: a validator shares one verifier, and so one provider, across threads.
+To use your own crypto provider, implement `IIAM4DCryptoProvider` and pass it to `TUniversalJWTSignatureVerifier.Create(AProvider)` or to a `CreateValidator` overload. Your implementation must support concurrent use, because each validator shares a single verifier and therefore a single crypto provider across threads.
 
 | Method | Contract |
 |---|---|
@@ -326,13 +339,13 @@ Implement `IIAM4DCryptoProvider` and pass it to `TUniversalJWTSignatureVerifier.
 | `GetSupportedAlgorithms`, `SupportsAlgorithm(AAlg)` | Case-sensitive names. |
 | `GetProviderName` | For messages and logs. |
 
-Reject keys that fail `TIAM4DRSAPublicKey.IsValid` and signatures that are not exactly k bytes, as the built-in providers do. Optionally implement `IIAM4DECDSAMessageVerifier.ECDSAVerifyMessage(AMessage, ...)` to receive the signing input instead of its digest.
+Like the built-in providers, custom implementations must reject keys that fail `TIAM4DRSAPublicKey.IsValid` and signatures whose length is not exactly k bytes. You can also implement `IIAM4DECDSAMessageVerifier.ECDSAVerifyMessage(AMessage, ...)` if your provider needs the signing input rather than its digest.
 
 ### TaurusTLS (OpenSSL)
 
 - RS*: raw RSA public operation (`BN_mod_exp`), encoded message compared in constant time. PS* and ES*: `EVP_DigestVerify` over the message; `ECDSAVerify` over a digest: `EVP_PKEY_verify`.
 - Public keys imported as DER SubjectPublicKeyInfo (`d2i_PUBKEY`), without the RSA/EC_KEY APIs deprecated in OpenSSL 3.0.
-- OpenSSL is loaded on the first provider creation (thread-safe); OpenSSL older than 3.0 or missing raises `EIAM4DOpenSSLException` (`ecCryptoProviderUnavailable`). TaurusTLS loads both libcrypto and libssl: deploy both. If the application already uses TaurusTLS for TLS, the same libraries are shared.
+- OpenSSL is loaded when the first provider is created. This operation is thread-safe. If OpenSSL is missing or older than 3.0, the library raises `EIAM4DOpenSSLException` (`ecCryptoProviderUnavailable`). TaurusTLS loads both libcrypto and libssl, so both libraries must be deployed. If the application already uses TaurusTLS for TLS connections, the same libraries are shared.
 - Library names searched by TaurusTLS: Win64 `libcrypto-4-x64.dll` then `-3-x64`, Win32 `libcrypto-4.dll` then `-3`, Unix `.so.4` then `.so.3` (and the matching libssl). Other platforms: see the TaurusTLS documentation.
 
 `TIAM4DOpenSSL` (unit `IAMClient4D.Crypto.TaurusTLS.Common`), all members thread-safe:
@@ -343,8 +356,13 @@ Reject keys that fail `TIAM4DRSAPublicKey.IsValid` and signatures that are not e
 | `EnsureLoaded` | Loads OpenSSL on the first call and checks the version; once loaded, takes no lock. |
 | `VersionNumber`, `VersionText` | `OPENSSL_VERSION_NUMBER` format; `major.minor.patch`. |
 | `LastErrorMessage` | Drains the OpenSSL error queue of the calling thread. |
+| `EnterCalls`, `TryEnterCalls`, `LeaveCalls`, `CloseCalls`, `SetUnloadHandler` | For the providers of the library: the gate around their OpenSSL calls (see below). |
 
-Public key cache of `TIAM4DTaurusTLSCryptoProvider` (class members, shared by all instances): parsed keys (`EVP_PKEY`) for PS* and ES*, keyed by the DER SubjectPublicKeyInfo, so a rotated key is a new entry. RS* parses no key.
+When TaurusTLS unloads OpenSSL (`GetOpenSSLLoader.Unload` or TaurusTLS unit finalization), the crypto providers stop accepting OpenSSL calls. Before `OPENSSL_cleanup`, a TaurusTLS lifecycle action waits for in-flight calls to finish, for up to three seconds, and releases cached keys. While OpenSSL is unloaded, all operations on `TIAM4DTaurusTLSCryptoProvider` and `TIAM4DTaurusTLSStorageCryptoProvider` raise `EIAM4DOpenSSLException`. When OpenSSL is loaded again, either by TaurusTLS or through `EnsureLoaded` (including calls made by a new provider or `VersionNumber`), the existing providers become usable again.
+
+If a call does not finish within the three-second wait, the gate remains closed for as long as that call is in progress. Cached keys from the unloaded OpenSSL instance are not freed at that point. Instead, they are discarded without calling OpenSSL before a subsequent load reopens the gate. If that call is still running when OpenSSL is reloaded, the gate remains closed. After the call finishes, the first `EnsureLoaded` invocation (including one through a new provider or `VersionNumber`) discards the old keys and reopens the gate. If another unload occurs first, it discards the keys instead. In the meantime, only the outstanding call may still obtain keys from the unloaded OpenSSL instance. Once the provider units begin finalization, the gate remains closed permanently and `EnsureLoaded` raises an exception.
+
+`TIAM4DTaurusTLSCryptoProvider` maintains a public key cache shared by all instances (exposed through class members). It stores parsed keys (`EVP_PKEY`) for PS* and ES* algorithms, indexed by their DER SubjectPublicKeyInfo representation, so a rotated key produces a new entry. RS* algorithms do not parse keys.
 
 | Member | Description |
 |---|---|
@@ -352,7 +370,7 @@ Public key cache of `TIAM4DTaurusTLSCryptoProvider` (class members, shared by al
 | `KeyCacheStats` | `TIAM4DKeyCacheStats`: `Count`, `Capacity`, `Hits`, `Misses`, `Evictions`. |
 | `ClearKeyCache` | Frees the cached keys (counters kept). |
 
-Keys are freed when dropped, at unit finalization and when TaurusTLS unloads OpenSSL.
+Keys are freed when evicted from the cache, during unit finalization and when TaurusTLS unloads OpenSSL. While OpenSSL is unloaded, `ClearKeyCache` and changes to `KeyCacheCapacity` have no effect.
 
 ## TLS certificate validation
 
@@ -365,9 +383,9 @@ Unit `IAMClient4D.Common.Security`.
 | Mode | Certificate accepted when |
 |---|---|
 | `svmStrict` (default) | the platform accepts it (chain, host name, dates) and, with pinned keys, its key is pinned |
-| `svmAllowSelfSigned` | its subject is not empty and the current time is within its validity dates; chain and host name are not checked. With pinned keys, its key must be pinned. Without pins it is insecure: tests only. |
+| `svmAllowSelfSigned` | its subject is not empty and the current time is within its validity dates (both in UTC, as `THTTPClient` reports the dates); chain and host name are not checked. With pinned keys, its key must be pinned. Without pins it is insecure: tests only. |
 
-The Keycloak client sets the mode with `WithStrictSSL` / `WithAllowSelfSignedSSL` of the builder ([Core.md](Core.md)). The HTTPS gateway of the sample environment (`tls` profile) has a self-signed certificate:
+The Keycloak client selects the validation mode through the builder's `WithStrictSSL` and `WithAllowSelfSignedSSL` methods ([Core.md](Core.md)). The following example connects to the HTTPS gateway in the sample environment (`tls` profile), which uses a self-signed certificate:
 
 <!-- snippet ver=3.0 kind=body ctx=client -->
 ```delphi
@@ -379,39 +397,51 @@ LClient := TIAM4DClientConfigBuilder.New
 
 ### When the validator is called
 
-The library installs `OnValidateServerCertificate` on a `THTTPClient` only when it is needed (`TIAM4DHTTPClientSSLHelper.IsCallbackNeeded`): in `svmAllowSelfSigned`, or with pinned keys. In `svmStrict` without pins the platform alone validates. On Android the callback is always installed, because the Android `THTTPClient` without a callback accepts an untrusted CA and an expired certificate (it records the failure in `SecureFailureReasons` and goes on); with the callback the verdict of the platform counts.
+The library installs `OnValidateServerCertificate` on a `THTTPClient` only when certificate validation requires a callback (`TIAM4DHTTPClientSSLHelper.IsCallbackNeeded`): in `svmAllowSelfSigned` mode or when public key pins are configured. In `svmStrict` mode without pins, certificate validation is handled entirely by the platform. Android is an exception: the callback is always installed because Android's `THTTPClient` accepts untrusted CAs and expired certificates when no callback is present, recording the failure in `SecureFailureReasons` but continuing the request. Installing the callback ensures that the platform's validation result is enforced.
 
 ### Public key pinning
 
-- Pins are checked in both modes, on every request of the client: discovery, token, userinfo, logout, and the JWKS download of the id_token validation. In `svmStrict` the certificate must also pass the system validation.
-- A pin is the SHA-256, as 64 hex characters (any case), of `TCertificate.PublicKey` as `THTTPClient` reports it: the RSA modulus as uppercase hex (Windows, Android, macOS/iOS). It is not the RFC 7469 SPKI hash: `THTTPClient` reports no DER.
-- Only RSA keys can be pinned. A certificate whose platform reports no key (EC) is refused once pins are set; on macOS/iOS only 2048-bit RSA keys are reported. The `tls` gateway of the sample environment uses an EC P-256 certificate, so it cannot be pinned.
-- Linux: libcurl validates the certificate without calling back, so `AddPinnedPublicKeys` raises `ENotSupportedException` (and `Build` with `WithPinnedPublicKeys`).
-- Pin the key of the next certificate too, so that a key rotation does not lock the clients out.
+- Pins are checked in both validation modes on every client request, including discovery, token, UserInfo and logout requests, as well as JWKS downloads for id_token validation. In `svmStrict` mode, the certificate must also pass the platform's validation checks.
+- A pin is the SHA-256 hash, represented as 64 hexadecimal characters (case-insensitive), of `TCertificate.PublicKey` as reported by `THTTPClient`: the RSA modulus in uppercase hexadecimal on Windows, Android, macOS and iOS. This is not the SPKI hash defined by RFC 7469, since `THTTPClient` does not expose the DER representation.
+- Only RSA public keys can be pinned. Once pins are configured, certificates for which the platform reports no public key (EC) are rejected. On macOS and iOS, only 2048-bit RSA keys are reported. The sample environment's `tls` gateway uses a P-256 EC certificate and therefore cannot be pinned.
+- On Linux, libcurl validates certificates without invoking the callback. Consequently, `AddPinnedPublicKeys` raises `ENotSupportedException`, as does `Build` when `WithPinnedPublicKeys` is configured.
+- Include a pin for the next certificate's public key before rotating the key, so that existing clients can continue connecting after the rotation.
 
-Computing a pin from the server certificate with OpenSSL (the same recipe `tests/TLS` uses):
+The following OpenSSL commands compute a pin from the server certificate using the same approach as `tests/TLS`:
 
 ```bash
 openssl s_client -connect host:443 -servername host </dev/null | openssl x509 > server.pem
 openssl x509 -in server.pem -noout -modulus | cut -d= -f2 | tr -d '\r\n' | openssl dgst -sha256
 ```
 
-`TIAM4DSSLCertificateValidator.CalculatePublicKeyHash(TCertificate.PublicKey)` gives the same value from code (PEM headers and whitespace removed, SHA-256 of the UTF-8 text, hex). A refused certificate reports its hash in the message of `OnCertificateValidation`.
+In Delphi, `TIAM4DSSLCertificateValidator.CalculatePublicKeyHash(TCertificate.PublicKey)` produces the same value: it removes whitespace, computes the SHA-256 hash of the UTF-8 text and returns the hexadecimal representation. It expects the modulus text reported by `TCertificate.PublicKey`, not a PEM-encoded public key. Hashing a PEM key will not produce a matching pin. When a certificate is rejected, its hash is included in the message passed to `OnCertificateValidation`.
 
-The client sets pins with `WithPinnedPublicKeys` (builder) or `AddPinnedPublicKeys` / `ClearPinnedPublicKeys` (`IIAM4DClient`); the DMVC filter with `PinnedPublicKeys` or `SSLValidator` of its configuration ([DMVC.md](DMVC.md)).
+Configure client pins through `WithPinnedPublicKeys` on the builder, or through `AddPinnedPublicKeys` and `ClearPinnedPublicKeys` on `IIAM4DClient`. For the DMVC filter, use `PinnedPublicKeys` or `SSLValidator` in its configuration ([DMVC.md](DMVC.md)).
 
 ### IIAM4DSSLCertificateValidator
 
 | Method | Description |
 |---|---|
-| `SetValidationMode(AMode)`, `GetValidationMode` | Validation mode. |
+| `SetValidationMode(AMode)`, `GetValidationMode` | Validation mode. Another mode while a component holds it (see below) raises `EIAM4DInvalidConfigurationException`. |
 | `AddPinnedPublicKeys(AHashes)` | Adds pins. Empty, not 64 characters or not hex: `EArgumentException`; Linux: `ENotSupportedException`. An empty array is ignored. |
 | `ClearPinnedPublicKeys`, `HasPinnedPublicKeys` | |
 | `ValidateCertificate(ACertificate, ASystemAccepted): Boolean` | `ASystemAccepted` is the verdict of the platform; `svmStrict` must require it. |
 
-`TIAM4DSSLCertificateValidator` implements it, thread-safe (critical section), default mode `svmStrict`. Class functions `CalculatePublicKeyHash` and `NormalizePublicKeyFormat`.
+`TIAM4DSSLCertificateValidator` implements the interface and is thread-safe (using a critical section). Its default mode is `svmStrict`. It exposes the class functions `CalculatePublicKeyHash` and `NormalizePublicKeyFormat`. `ValidateCertificateInMode(AMode, ACertificate, ASystemAccepted)` validates a certificate in the specified `AMode` instead of the current mode, using the current pins.
 
-`OnCertificateValidation` (`TIAM4DCertificateValidationEvent`: `Sender`, `Certificate`, `Accepted`, `Reason`, `Message`) is raised after the decision, for logging and diagnostics; exceptions in the handler are swallowed. It is raised only when the callback is installed (see above). `Reason` is a `TIAM4DCertificateRejectionReason`: `crrNone`, `crrEmptySubject`, `crrNotYetValid`, `crrExpired`, `crrPublicKeyPinningFailed`, `crrSystemValidationFailed`, `crrUnknown`. The validator of the Keycloak client is internal: to use the event, create the validator yourself, for example for a JWKS provider:
+`PinsVersion` tracks changes to the pins (`AddPinnedPublicKeys`, `ClearPinnedPublicKeys`). `PinsVersionOf(AValidator)` obtains the version for any validator: 0 for another implementation without pins, or `IAM4D_PINS_VERSION_UNKNOWN` for another implementation with pins. `ClaimValidationModeOf(AValidator, AMode)` calls `ClaimValidationMode` (described below) for a `TIAM4DSSLCertificateValidator`. For other implementations, it calls `SetValidationMode(AMode)` and returns `nil`, since no claim is held.
+
+A validator passed to `TIAM4DJWKSProvider` or `TIAM4DUserInfoClient` is shared with the caller (for example, a DMVC authenticator passes its `SSLValidator`). The provider or client uses the validation mode specified by its configuration and holds that mode throughout its lifetime. `ClaimValidationMode` returns a claim that holds the mode until its last reference is released; only the holder can release the claim or change the claimed mode through `ChangeClaimedValidationMode`.
+
+If another component requests a different mode on the same validator, it raises `EIAM4DInvalidConfigurationException` instead of changing the mode used by existing components. The same applies to `SetSSLValidationMode` on a JWKS provider and to `SetValidationMode` on the validator while another component holds the mode. Components configured with the same mode can share a validator, as the authenticators in web modules using the same configuration do.
+
+The Keycloak client holds the mode of its configuration on its `SSLValidator`, whether it owns the validator or receives it through `WithSSLValidator`. The mode is held from the first configuration, but not before it or after a failed configuration. Clients created with the same validator and configured in the same mode can therefore share it. Reconfiguring a client with a different mode is rejected while another component holds that validator's mode.
+
+Pins added to a shared validator apply to the next request from every JWKS provider, UserInfo client and Keycloak client using it. Clearing pins in one component clears them for all. HTTP client pools reuse a client only while the validator's `PinsVersion` still matches the version recorded when the client was created, because an existing connection was validated against the pins in effect at that time. When a custom validator has pins, HTTP clients are not reused. A custom implementation of the interface does not have its mode held; only `TIAM4DJWKSProvider.Create` with `AHoldSSLMode` set to False checks that the validator's mode matches the HTTP configuration.
+
+The `OnCertificateValidation` event (`TIAM4DCertificateValidationEvent`: `Sender`, `Certificate`, `Accepted`, `Reason`, `Message`) is raised after the validation decision and is intended for logging and diagnostics. Exceptions raised by the event handler are ignored. The event fires only when the certificate callback is installed, as described above. `Reason` is a `TIAM4DCertificateRejectionReason` with one of the following values: `crrNone`, `crrEmptySubject`, `crrNotYetValid`, `crrExpired`, `crrPublicKeyPinningFailed`, `crrSystemValidationFailed` or `crrUnknown`.
+
+To receive events from the Keycloak client's very first request (the discovery request made by `Build`), create the validator yourself and pass it to the builder using `WithSSLValidator`. The same validator can also be used by a JWKS provider:
 
 <!-- snippet ver=3.0 kind=decl ctx=jwt,security uses=IAMClient4D.Security.JWT.JWKS -->
 ```delphi
@@ -444,7 +474,14 @@ begin
 end;
 ```
 
-A custom validator implements `IIAM4DSSLCertificateValidator` (see [MIGRATION_3.0.md](../MIGRATION_3.0.md), section 3.3) and is connected to a `THTTPClient` through `TIAM4DHTTPClientSSLHelper`.
+**Handler threads and locking.** Both `OnCertificateValidation` and `ValidateCertificate` on a custom validator run within the HTTP request, on whichever thread `THTTPClient` uses to validate certificates. On Windows, Linux and Android this is the request thread; on macOS and iOS it is an `NSURLSession` thread, while the request thread waits for validation to finish. Some requests are made while the sending component holds a lock: this includes the Keycloak client's `Configure` (discovery), token refresh, `Logout` and `RevokeTokens`, and discovery in `TIAM4DUserInfoClient`. A handler must therefore avoid the following:
+
+- Calling the component whose request is being validated, or a client sharing the validator. On macOS and iOS, this causes a deadlock because the request thread holds the lock while waiting for the handler. On other platforms, it re-enters the request already in progress.
+- Waiting for the main thread (for example, with `TThread.Synchronize`) or for another thread that may call the component.
+
+The handler should log the information or pass it to another thread without waiting for that thread to finish. The library does not detect these unsafe calls.
+
+A custom validator must implement `IIAM4DSSLCertificateValidator` (see section 3.3 of [MIGRATION_3.1.md](../MIGRATION_3.1.md)). Connect it to a `THTTPClient` through `TIAM4DHTTPClientSSLHelper`, or pass it to the Keycloak client through `WithSSLValidator`. `THTTPClient` invokes it only in `svmAllowSelfSigned` mode, when pins are configured (`HasPinnedPublicKeys`), or on Android. In `svmStrict` mode without pins, validation is performed entirely by the platform.
 
 ## HTTP client configuration
 
@@ -452,7 +489,7 @@ Unit `IAMClient4D.Core`.
 
 ### TIAM4DHTTPClientConfig
 
-Record. `ConnectionTimeout` bounds name resolution and connection; `ResponseTimeout` bounds each whole request of the library (connection, sending, response) and is also the send timeout. Milliseconds.
+This record holds the HTTP client settings. `ConnectionTimeout` limits name resolution and connection establishment. `ResponseTimeout` limits the entire request made by the library, including connecting, sending and receiving the response, and also serves as the send timeout. Both values are in milliseconds. On macOS, iOS and Android, the response timeout limits only the wait for incoming data, so a response that continues to arrive gradually is not interrupted.
 
 | Member | Description |
 |---|---|
@@ -463,33 +500,56 @@ Record. `ConnectionTimeout` bounds name resolution and connection; `ResponseTime
 
 ### TIAM4DHTTPClientFactory
 
-Creates `THTTPClient` instances; the caller frees them. Every client has the timeouts of the configuration, `SendTimeout` = `ResponseTimeout`, user agent `IAMClient4D/3.0.0` and `HandleRedirects = False`: a 3xx is returned, never followed (it could go to `http://` or another host with the credentials and without the pin check).
+The factory creates `THTTPClient` instances that the caller is responsible for freeing. Each client uses the configured timeouts, sets `SendTimeout` to `ResponseTimeout`, and identifies itself with the user agent `IAMClient4D/` followed by `IAM4D_VERSION` (`IAMClient4D/3.1.0`). It also sets `HandleRedirects = False`: 3xx responses are returned rather than followed, because a redirect could send credentials to an `http://` URL or another host without the pin check.
 
 | Method | Description |
 |---|---|
 | `CreateHTTPClient(AConfig)`, `CreateHTTPClient(AClientConfig)`, `CreateHTTPClient` | SSL mode of the configuration (default configuration for the last). `svmAllowSelfSigned` uses a shared validator in that mode, without pins. |
 | `CreateHTTPClient(AClientConfig, ASSLHelper)` | Validates with the validator of `ASSLHelper` (its pins included); the caller keeps the helper alive and frees it. |
-| `Execute(AClient, AMethod, AURL, ASource, AHeaders)` | One request bounded by `ResponseTimeout` as a whole (WinHTTP alone applies it per network operation; on Windows the request is cancelled at the deadline). Raises `EIAM4DNetworkTimeoutException`, `EIAM4DSSLCertificateException` (certificate refused), `EIAM4DNetworkUnreachableException` (other network errors), never a raw `ENetException`. |
-| `GetWithRetry(AClient, AUrl, AHeaders, AMaxRetries = 3)`, `PostFormUrlEncodedWithRetry(AClient, AUrl, AForm, AHeaders, AMaxRetries = 3)` | Up to `AMaxRetries` attempts, with exponential backoff, for network errors, 429 and transient 5xx; no retry of 4xx, of a timeout or of a certificate error. After the last attempt a 429/5xx response is returned, not raised. |
+| `Execute(AClient, AMethod, AURL, ASource, AHeaders, AMaxResponseBytes = 0)` | Executes one request subject to `ResponseTimeout` as an overall deadline. WinHTTP itself applies the timeout per network operation; on Windows, the library cancels the request at the deadline. On macOS, iOS and Android, there is no overall request deadline. Raises `EIAM4DNetworkTimeoutException`, `EIAM4DSSLCertificateException` (certificate rejected) or `EIAM4DNetworkUnreachableException` (other network errors), never a raw `ENetException`. When `AMaxResponseBytes` is greater than 0, a body exceeding that limit raises `EIAM4DResponseTooLargeException` regardless of status and the download is stopped. On macOS, iOS and Android, responses with a status of 300 or higher are read to the end and discarded. |
+| `GetWithRetry(AClient, AUrl, AHeaders, AMaxRetries = 3, AMaxResponseBytes = 0, AMaxRetryAfterSeconds = IAM4D_POST_RETRY_AFTER_MAX_SECONDS)` | Makes up to `AMaxRetries` attempts for network errors (with exponential backoff), 429 responses and transient 5xx responses. Retry delays follow the rules of `PostFormUrlEncodedWithRetry`, with `Retry-After` limited to `AMaxRetryAfterSeconds`. Other 4xx responses, timeouts, certificate errors and oversized response bodies are not retried. After the final attempt, or if the retry delay cannot be honoured, the 429/5xx response is returned rather than raised as an exception. |
+| `PostFormUrlEncodedWithRetry(AClient, AUrl, AForm, AHeaders, AMaxRetries = 3)` | POST is not idempotent, so requests are retried only after a 429 or 503 response. The retry follows `Retry-After` (decimal seconds), or a backoff if the header is absent. The response is returned immediately if `Retry-After` is not expressed in decimal seconds (for example, an HTTP date or `0x1E`), exceeds `IAM4D_POST_RETRY_AFTER_MAX_SECONDS` (30), or would exceed the remaining `ResponseTimeout` budget measured from the beginning of the call. Network errors, timeouts and other status codes are not retried. After the final attempt, the response is returned rather than raised as an exception. The request body (the one used by `THTTPClient.Post`) is encoded once and zeroed after the last attempt. The caller retains ownership of `AForm`. |
+| `EncodeFormBody(AForm)` | Encodes `AForm` as an `application/x-www-form-urlencoded` body using the same byte representation as `THTTPClient.Post`. To avoid leaving copies of the values in freed memory, the lines are read once without copying them and the UTF-8 buffers are zeroed. The caller is responsible for zeroing the returned buffer (`SecureZero`). The client's token, revocation and logout requests use this routine. |
+| `TryParseRetryAfter(AValue, out ASeconds)` | `Retry-After` in the delay-seconds form: decimal digits only (spaces around them ignored). |
 
-`TIAM4DHTTPClientSSLHelper` bridges an `IIAM4DSSLCertificateValidator` and `THTTPClient.OnValidateServerCertificate` (`ValidateServerCertificate`, `KeepPlatformVerdict`, `IsCallbackNeeded`, `SSLValidator`). Its owner frees it.
+`TIAM4DHTTPClientSSLHelper` connects an `IIAM4DSSLCertificateValidator` to `THTTPClient.OnValidateServerCertificate`. Its members include `ValidateServerCertificate`, `ValidateServerCertificateStrict`, `ValidateServerCertificateSelfSigned`, `KeepPlatformVerdict`, `IsCallbackNeeded` and `SSLValidator`.
+
+`HandlerFor(AMode)` returns the handler appropriate for a client created in `AMode`: `ValidateServerCertificateSelfSigned` for `svmAllowSelfSigned`, or `ValidateServerCertificateStrict` for `svmStrict`. With a `TIAM4DSSLCertificateValidator`, the handler validates in `AMode` regardless of the validator's current mode, so a subsequent mode change on a shared validator does not affect HTTP clients that have already been created. Other implementations cannot validate in an explicitly specified mode: they validate only if their current mode is `AMode`, otherwise the certificate is rejected. Custom validators must therefore apply `SetValidationMode` and report the current mode through `GetValidationMode`. The library's clients use this helper, and its owner is responsible for freeing it.
 
 `IIAM4DClient.CreateHTTPClient` returns a client with the SSL configuration and pins of the Keycloak client ([Core.md](Core.md)).
 
+### TLS versions and cipher suites
+
+TLS versions and cipher suites are determined by the platform. The library does not set a minimum TLS version or configure cipher suites, so it does not reject a server on the basis of its TLS version if the operating system accepts it. All library requests (discovery, token, JWKS, UserInfo, logout, revocation and Admin API), including those made through `TIAM4DAuthorizedHTTPClient`, use `THTTPClient` and therefore the platform's TLS stack. To enforce TLS 1.2 or later for all these requests, configure the TLS stack at system level. The selected crypto provider (`IAM4D_TAURUSTLS`, `IAM4D_TMS`) is not involved in TLS connections.
+
+For its internal requests, the library leaves `THTTPClient.SecureProtocols` empty, allowing the system to select the protocol versions. There is no library option to change this setting. If you configure a `THTTPClient` yourself, such as one returned by `IIAM4DClient.CreateHTTPClient` or exposed through `TIAM4DAuthorizedHTTPClient.HTTPClient`, the Delphi 13 RTL handles the setting as follows:
+
+| Platform | TLS stack | `SecureProtocols` |
+|---|---|---|
+| Windows | WinHTTP (Schannel) | Sets the versions of the WinHTTP session. If WinHTTP refuses the set (a Windows without TLS 1.3 in WinHTTP), the RTL sets it again without TLS 1.3 and does not check the result. |
+| Linux | libcurl | Ignored: libcurl and its TLS library choose the versions. |
+| macOS, iOS | `NSURLSession` | The lowest and the highest version of the set become minimum and maximum: a version left out between them is enabled all the same. |
+| Android | `HttpsURLConnection` | No effect: the RTL sets the versions on an `SSLEngine` that the connection does not use. |
+
 ## Plain HTTP rules
 
-A URL is plain HTTP to a non-loopback host when it starts with `http://` and its host is not `localhost`, an IPv4 literal in `127.0.0.0/8` or `::1` (`TIAM4DClientConfig.IsInsecureHTTPURL`; an unparsable URL counts as non-loopback). A name such as `127.0.0.1.example.com` is not the loopback.
+The library considers a URL to be plain HTTP to a non-loopback host if its scheme is `http` and its host is neither `localhost`, an IPv4 literal in `127.0.0.0/8`, nor `::1` (`TIAM4DClientConfig.IsInsecureHTTPURL`). URLs that cannot be parsed are treated as non-loopback. A hostname such as `127.0.0.1.example.com` does not qualify as loopback. An `http` URL that does not begin with `http://` is also treated as non-loopback: the RTL interprets backslashes as slashes and sends `http:\\host` over plain HTTP.
+
+Where only HTTP(S) URLs are permitted, the URL must begin with `http://` or `https://` and contain a host (`TIAM4DClientConfig.IsWellFormedHTTPURL`). This applies to the Keycloak client and Admin API `BaseURL`, the issuer and UserInfo endpoint of `TIAM4DUserInfoClient`, discovery document endpoints and the post-logout redirect URI. Invalid URLs raise `EIAM4DInvalidConfigurationException`, identifying the offending value, even when `AllowInsecureHTTP` is enabled.
 
 | Where | Rule | Override |
 |---|---|---|
 | Keycloak client `BaseURL` and external callback URL | Plain HTTP to a non-loopback host: `EIAM4DInvalidConfigurationException` at `Build` / configuration | `WithAllowInsecureHTTP` (builder), `TIAM4DClientConfig.WithAllowInsecureHTTP` |
 | `GenerateLogoutURL` post-logout redirect URI | HTTP(S) only; plain HTTP to a non-loopback host refused | same `AllowInsecureHTTP` |
 | Discovery document of an `https` realm | Any `http` endpoint (authorization, token, userinfo, end session, revocation, JWKS): `EIAM4DInvalidConfigurationException` | none |
+| Discovery document of an `http` realm | Without the opt-in, plain HTTP to a non-loopback host refused, also for a realm on the loopback and for a document cached by a client with the opt-in | `AllowInsecureHTTP` of the client |
 | App redirect (`WithAppRedirect`) | Private-use scheme only; `http` and `https` refused (`EArgumentException`) | none |
 | JWKS provider | `jwks_uri` must be HTTP(S), and HTTPS for an HTTPS issuer | none |
+| `TIAM4DUserInfoClient`, DMVC `User.UserInfoEndpoint` | A UserInfo endpoint given explicitly must not be plain HTTP to a non-loopback host, unless the issuer is too (an empty issuer counts as `https`); otherwise `EIAM4DInvalidConfigurationException` at creation, a startup error in DMVC. A discovered endpoint must be `https` when the issuer is `https`, and must not be plain HTTP to another host when the issuer is on the loopback | `AAllowInsecureHTTP` of the constructors, `User.AllowInsecureHTTP` (not for the discovered endpoint of an `https` issuer) |
 | `TIAM4DAuthorizedHTTPClient` | Bearer not sent over plain HTTP to a non-loopback host (`EIAM4DInvalidConfigurationException`); a URL that is not HTTP(S): `EArgumentException`; redirects never followed | `AllowInsecureHTTP` property |
+| Admin API base URL ([AdminAPI.md](AdminAPI.md#construction)) | Plain HTTP to a non-loopback host: `EIAM4DInvalidConfigurationException` at creation | `AAllowInsecureHTTP` of the constructors; with `Create(AClient, ...)`, also the `AllowInsecureHTTP` of the `TIAM4DKeycloakClient` for the hosts of its `BaseURL` and issuer |
 
-`AllowInsecureHTTP` defaults to `False` everywhere. Code, tokens, passwords and client secrets then travel in clear text: use it only in test environments (for example Keycloak on the LAN for a phone), never in production.
+`AllowInsecureHTTP` defaults to `False` throughout the library. Enabling it allows authorization codes, tokens, passwords and client secrets to travel in clear text. Use it only in test environments (for example, when a phone connects to a Keycloak instance on the local network), never in production.
 
 <!-- snippet ver=3.0 kind=body ctx=client -->
 ```delphi
@@ -500,7 +560,7 @@ LClient := TIAM4DClientConfigBuilder.New
   .Build;
 ```
 
-The validator and the JWKS provider used on their own (outside the client) apply only the `jwks_uri` rule: an `http://` issuer is accepted on any host.
+When used independently of the client, the validator and JWKS provider enforce only the `jwks_uri` rule described above: an `http://` issuer is accepted on any host.
 
 ## Tests
 

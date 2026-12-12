@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.IdentityProvider.Keycloak.Async.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -52,8 +52,15 @@ type
     FSyncManager: IIAM4DIdentityProviderManager;
   public
     constructor Create(const ASyncManager: IIAM4DIdentityProviderManager); overload;
-    constructor Create(const AClient: IIAM4DClient; const ABaseURL: string = ''; const ARealm: string = ''); overload;
-    constructor Create(const AAccessToken: string; const ABaseURL: string; const ARealm: string); overload;
+    /// <summary>As TIAM4DKeycloakIdentityProviderManager.Create(AClient, ...)</summary>
+    constructor Create(const AClient: IIAM4DClient; const ABaseURL: string = ''; const ARealm: string = '';
+      AAllowInsecureHTTP: Boolean = False); overload;
+    /// <summary>
+    /// Static token, default HTTP configuration. AAllowInsecureHTTP: test environments only, a base URL
+    /// in plain HTTP to a host other than the loopback (the admin token travels in clear text)
+    /// </summary>
+    constructor Create(const AAccessToken: string; const ABaseURL: string; const ARealm: string;
+      AAllowInsecureHTTP: Boolean = False); overload;
 
     function GetIdentityProvidersAsync: IAsyncPromise<TArray<TIAM4DIdentityProvider>>; overload;
     function GetIdentityProvidersAsync(const ASearch: string; const AFirst, AMax: Integer): IAsyncPromise<TArray<TIAM4DIdentityProvider>>; overload;
@@ -85,15 +92,17 @@ begin
 end;
 
 constructor TIAM4DKeycloakIdentityProviderManagerAsync.Create(const AClient: IIAM4DClient; const ABaseURL: string;
-  const ARealm: string);
+  const ARealm: string; AAllowInsecureHTTP: Boolean);
 begin
-  Create(TIAM4DKeycloakIdentityProviderManager.Create(AClient, ABaseURL, ARealm) as IIAM4DIdentityProviderManager);
+  Create(TIAM4DKeycloakIdentityProviderManager.Create(AClient, ABaseURL, ARealm, AAllowInsecureHTTP)
+    as IIAM4DIdentityProviderManager);
 end;
 
 constructor TIAM4DKeycloakIdentityProviderManagerAsync.Create(const AAccessToken: string; const ABaseURL: string;
-  const ARealm: string);
+  const ARealm: string; AAllowInsecureHTTP: Boolean);
 begin
-  Create(TIAM4DKeycloakIdentityProviderManager.Create(AAccessToken, ABaseURL, ARealm) as IIAM4DIdentityProviderManager);
+  Create(TIAM4DKeycloakIdentityProviderManager.Create(AAccessToken, ABaseURL, ARealm, TIAM4DHTTPClientConfig.Default,
+    AAllowInsecureHTTP) as IIAM4DIdentityProviderManager);
 end;
 
 function TIAM4DKeycloakIdentityProviderManagerAsync.GetIdentityProvidersAsync: IAsyncPromise<TArray<TIAM4DIdentityProvider>>;

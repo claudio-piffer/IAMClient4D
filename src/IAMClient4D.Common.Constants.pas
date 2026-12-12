@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Common.Constants.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -26,11 +26,12 @@ unit IAMClient4D.Common.Constants;
 interface
 
 const
-  // === Version (Semantic Versioning): IAM4D_VERSION_MAJOR >= 3 for code that needs this release ===
+  // === Version (Semantic Versioning). Code that needs this release:
+  // (IAM4D_VERSION_MAJOR > 3) or ((IAM4D_VERSION_MAJOR = 3) and (IAM4D_VERSION_MINOR >= 1)) ===
   IAM4D_VERSION_MAJOR = 3;
-  IAM4D_VERSION_MINOR = 0;
+  IAM4D_VERSION_MINOR = 1;
   IAM4D_VERSION_PATCH = 0;
-  IAM4D_VERSION = '3.0.0';
+  IAM4D_VERSION = '3.1.0';
 
   // === General ===
   IAM4D_SECOND_PER_DAY = 86400;
@@ -71,6 +72,11 @@ const
   IAM4D_OAUTH2_ERROR = 'error';
   IAM4D_OAUTH2_ERROR_DESCRIPTION = 'error_description';
   IAM4D_OAUTH2_ERROR_INVALID_GRANT = 'invalid_grant';
+
+  // === Context keys of EIAM4DException ===
+  // A second error of the token storage met while the one raised was handled (class and message),
+  // e.g. a clear refused after a refreshed id_token of another identity
+  IAM4D_CONTEXT_TOKEN_STORAGE_ERROR = 'token_storage_error';
 
   // === OAuth2 Values ===
   IAM4D_OAUTH2_GRANT_TYPE_AUTHORIZATION_CODE = 'authorization_code';

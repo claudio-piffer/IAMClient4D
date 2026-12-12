@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Keycloak.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -29,12 +29,9 @@ uses
   System.SysUtils,
   System.Classes,
   System.JSON,
-  System.Generics.Collections,
   System.Threading,
   System.SyncObjs,
-  System.Net.URLClient,
   System.Net.HttpClient,
-  System.NetEncoding,
   System.DateUtils,
   Async.Core,
   IAMClient4D.Core,
@@ -42,9 +39,14 @@ uses
   IAMClient4D.Callback.Handler,
   IAMClient4D.Common.Security,
   IAMClient4D.Common.JSONUtils,
-  IAMClient4D.Common.PKCEGenerator,
   IAMClient4D.Security.Core,
-  IAMClient4D.Exceptions;
+  IAMClient4D.Exceptions,
+  IAMClient4D.User,
+  IAMClient4D.Keycloak.Setup,
+  IAMClient4D.Keycloak.IDToken,
+  IAMClient4D.Keycloak.HTTP,
+  IAMClient4D.Keycloak.Session,
+  IAMClient4D.Keycloak.AuthURL;
 
 type
   /// <summary>
@@ -81,206 +83,221 @@ type
   /// 3. Use GetAccessTokenAsync() for API calls
   ///
   /// Thread-safety: Internal synchronization for token refresh and auth completion.
+  /// Code of the application the client calls: the token storage and OnCertificateValidation run
+  /// under locks of the client and must neither wait for a thread that may call the client nor call
+  /// it (IIAM4DTokenStorage, TIAM4DCertificateValidationEvent); OpenURLHandler runs without them.
+  /// Destruction: freed while a login is being completed, the client waits for its requests in
+  /// progress, each bounded by the HTTP timeouts of the configuration (WithConnectionTimeout,
+  /// WithResponseTimeout).
   /// Token storage: Configurable via constructor (defaults to AES-encrypted memory storage).
   /// SSL validation: strict or self-signed mode, public key pinning in both modes.
   /// Token refresh: Automatic refresh on access token expiry.
   /// PKCE: Automatically applied to Authorization Code flow (SHA-256).
   /// id_token: every id_token received from the token endpoint is validated before the tokens are
   /// stored (signature with the keys of the jwks_uri of the discovery document, iss, aud, azp, exp, iat;
-  /// nonce and auth_time in the Authorization Code flow; sub, aud and nonce of the login after a refresh).
+  /// nonce and auth_time in the Authorization Code flow; iss, sub, aud, nonce and azp of the login after a refresh).
   /// Callback modes: Local server (desktop) or external (web apps like uniGUI).
   /// </remarks>
   TIAM4DKeycloakClient = class(TInterfacedObject, IIAM4DClient)
+  private type
+    // What a configuration gives the requests (TIAM4DKeycloakSetup)
+    TSetup = TIAM4DKeycloakSetup;
+    // UserInfo answer for the user of AIDToken (BuildUser frees it). It may set AIDToken to a newer
+    // id_token of the same session, the one the user is then built from
+    TUserInfoFetch = reference to function(var AIDToken: string): TJSONObject;
   private
-    FScopes: TStrings;
-    FKeycloakConfig: TIAM4DClientConfig;
+    // Written by ConfigureLocked only (under FConfigLock), read with GetSetup. FSetupLock is a leaf:
+    // nothing is taken under it
+    FSetup: TSetup;
+    FSetupLock: TCriticalSection;
+    // Generation of the last configuration; under FConfigLock
+    FSetupGeneration: Int64;
     FCallbackMode: TIAM4DCallbackMode;
-    FCallbackHandler: IIAM4DCallbackHandler;
     FAuthCompletionSource: IAsyncTaskCompletionSource<string>;
+    // Setup the current local flow started with: its callback server, context and endpoints, also
+    // after a new configuration. Set and cleared with FAuthCompletionSource, under FAuthCompletionLock
+    FAuthSetup: TSetup;
     FAuthCompletionLock: TCriticalSection;
+    // Start of a flow (its promise, context and URL) and its cancellation, one at a time: a flow is
+    // never checked against the context of another. Taken after FConfigLock (Configure clears the
+    // context) and before FAuthCompletionLock. Never held while code of the user runs or the main
+    // thread is waited for: the browser is opened after it is released
+    FAuthStartLock: TCriticalSection;
+    // Starts and stops of the callback handlers, one at a time. A leaf of the client: taken after
+    // FAuthCompletionLock (a cancel inside it stops the server), only the locks of the handler and of
+    // its server under it; never by a connection thread (the callback runs the client in a task)
+    FCallbackServerLock: TCriticalSection;
+    // Counts the local flows registered (under FAuthCompletionLock): the stop of an ended flow is
+    // skipped once a newer one owns the server. Read with TInterlocked
+    FFlowEpoch: Int64;
     FPendingWork: IIAM4DPendingWork;
     FRefreshLock: TCriticalSection;
-    // Serializes the writes of FTokenStorage (leaf lock: nothing else is taken under it).
-    // FTokenGeneration grows at each write: a refresh stores its tokens only when no login,
-    // logout or new configuration wrote in the meantime
-    FTokenSaveLock: TCriticalSection;
-    FTokenGeneration: Int64;
     FSSLValidator: IIAM4DSSLCertificateValidator;
-    FSSLHelper: TIAM4DHTTPClientSSLHelper;
+    // Claim on the mode of FSSLValidator, from the first configuration while the client lives; nil
+    // before it, after a configuration that failed and for a validator given that is not a TIAM4DSSLCertificateValidator (its mode is
+    // set, not held). Written under FConfigLock
+    FSSLModeClaim: IInterface;
+    // FSSLValidator was given to the constructor: every request goes through it (no shared cache)
+    FSSLValidatorGiven: Boolean;
+    // Pool of HTTP clients and the requests of the protocol (its lock is a leaf)
+    FHTTP: TIAM4DKeycloakHTTP;
 
-    // Pool of HTTP clients (connection reuse): each request borrows one, so the calls of a client
-    // run in parallel. A new configuration or a pin change bumps the generation: the clients of the
-    // previous one are freed when they come back. Under FHTTPClientLock
-    FHTTPClientPool: TStack<THTTPClient>;
-    FHTTPClientGeneration: Integer;
-    FHTTPClientLock: TCriticalSection;
-
-    FWellKnownEndPoints: TIAM4DWellKnownEndpoints;
-    // Pinned public keys: the discovery document is always fetched through this client
-    FHasPinnedKeys: Boolean;
-    FState: string;
-    FNonce: string;
-    FPKCEVerifier: string;
-    FPKCEChallenge: string;
+    // Context of the current login (state, nonce, PKCE, options): read and written under FAuthStartLock
+    FAuthParams: TIAM4DKeycloakAuthParams;
     // Options of the current login (StartAuthorizationFlowAsync, InitializeAuthorizationFlow, GenerateAuthURL)
     FAuthOptions: TIAM4DAuthRequestOptions;
     // kc_action_status of the last local flow; under FAuthCompletionLock
     FKeycloakActionStatus: string;
-    FTokenStorage: IIAM4DTokenStorage;
-    // Validator of the id_tokens: issuer, keys and timeouts of the current configuration
-    FIDTokenValidator: IIAM4DJWTValidator;
+    // Tokens and user of the session in the token storage, with their generations (its lock is a leaf)
+    FSession: TIAM4DKeycloakSession;
+    // Validator of the id_tokens and the checks on them (its lock is a leaf)
+    FIDToken: TIAM4DKeycloakIDTokenVerifier;
+    // One at a time: Configure, AddPinnedPublicKeys, ClearPinnedPublicKeys. Mode of FSSLValidator,
+    // FSetup and the id_token validator agree when it is released. Taken
+    // before any other lock of the client, never while holding one
+    FConfigLock: TCriticalSection;
 
-    function GetRealmURL: string;
-    procedure InternalWellKnownFetchEndpoints;
-    function ExecuteCallHTTP<T>(const AOperation: TFunc<THTTPClient, T>): T;
-    function AcquireHTTPClient(out AGeneration: Integer): THTTPClient;
-    procedure ReleaseHTTPClient(AClient: THTTPClient; AGeneration: Integer);
-    /// <summary>Frees the pooled clients; the borrowed ones are freed when they come back</summary>
-    procedure DiscardHTTPClients;
-    procedure GeneratePKCE;
-    /// <summary>
-    /// Refresh token grant; APreviousIDToken is the id_token of the session, the refreshed one must
-    /// match it (ValidateRefreshedIDToken). The new tokens are stored only after the validation.
-    /// </summary>
+    function GetSetup: TSetup;
+    // Pinned keys or a validator given: discovery and JWKS only through this client, never from the
+    // discovery cache or a provider shared with other clients. Under FConfigLock
+    function OwnRequestsOnly: Boolean;
+    // The previous setup is released outside the lock (its callback handler may be freed)
+    procedure PublishSetup(const ASetup: TSetup);
     /// <summary>
     /// Refreshes ACurrent. A refresh_token or id_token missing from the response keeps the one of
-    /// ACurrent (RFC 6749 6, OpenID Connect Core 12.2). With the signing keys unavailable the new
-    /// tokens are saved with the id_token of ACurrent: Keycloak may have rotated the refresh token.
+    /// ACurrent (RFC 6749 6, OpenID Connect Core 12.2). Once Keycloak has answered, its tokens are
+    /// either stored or their session is ended on the server as EndUnstoredSession says, with the
+    /// sid of ACurrent (errors ignored): with rotation the refresh token of the answer is the only
+    /// one that still ends it.
+    /// - A refreshed id_token of another identity (CheckRefreshedIdentity): the stored session is
+    ///   cleared if still that one, ended on the server, the error raised.
+    /// - A refreshed id_token refused for another reason (signature, exp, iat, nbf, unknown kid: the
+    ///   clock or keys in cache), or keys unavailable: the new access and refresh tokens are stored
+    ///   with the id_token of ACurrent; the error, not the one of keys unavailable, is raised after
+    ///   the save.
+    /// - The storage refuses the save: the session is cleared and ended, the error raised.
     /// AGeneration is the token generation ACurrent was read at: AStored is False when another
-    /// write came first (login, logout, new configuration) and the refreshed tokens were dropped.
+    /// write (login, clear, new configuration) came first and the refreshed tokens were dropped.
     /// </summary>
-    function RefreshTokensInternal(const ACurrent: TIAM4DTokens; AGeneration: Int64;
+    function RefreshTokensInternal(const ASetup: TSetup; const ACurrent: TIAM4DTokens; AGeneration: Int64;
       out AStored: Boolean): TIAM4DTokens;
-    /// <summary>Stores the tokens of a login, replacing any others</summary>
-    procedure StoreTokens(const ATokens: TIAM4DTokens);
-    /// <summary>Stores ATokens only if no write happened since AGeneration</summary>
-    function TryStoreTokens(const ATokens: TIAM4DTokens; AGeneration: Int64): Boolean;
-    function CurrentTokenGeneration: Int64;
-    /// <summary>ClearTokens, only if no write happened since AGeneration (a newer login stays)</summary>
-    procedure ClearTokensOf(AGeneration: Int64);
-    /// <exception cref="EIAM4DException">Raised when HTTP request fails or response is not 200/201</exception>
-    /// <exception cref="EIAM4DNetworkUnreachableException">Raised on network errors</exception>
-    function PostToTokenEndpoint(const AParams: TStrings): TJSONObject;
-    function ExchangeCodeForTokens(const ACode, ACodeVerifier: string): TIAM4DTokens;
     /// <summary>
-    /// Validator of the id_tokens for the current discovery document: issuer of the discovery,
-    /// keys of its jwks_uri (fetched with the SSL mode and the timeouts of the client), audience
-    /// client_id, clock skew IAM4D_AUTH_TIME_CLOCK_SKEW_SECONDS
+    /// FetchUserInfo with the access token of the session; on 401 the access token is renewed once
+    /// (it may have been revoked while the session is alive). A second 401 clears the tokens.
+    /// AIDToken: the id_token stored with the access token that got the answer, so the caller
+    /// checks the subject against the same session also when a login stores another one meanwhile
     /// </summary>
-    procedure CreateIDTokenValidator;
+    function FetchSessionUserInfo(const ASetup: TSetup; out AIDToken: string): TJSONObject;
+    /// <summary>OpenID Connect Core 5.3.2: the sub of the UserInfo answer is the one of the id_token</summary>
+    procedure CheckUserInfoSubject(const AUserInfo, AIDClaims: TJSONObject);
+    /// <summary>
+    /// User of the id_token AIDToken, as Config.UserOptions says: from the id_token, or from the
+    /// UserInfo answer AFetchUserInfo returns merged over the claims of the id_token it leaves (its
+    /// argument). AForceUserInfo: UserInfo also when ulmAuto would use the id_token (not in
+    /// ulmTokenOnly). nil without an id_token
+    /// </summary>
+    function BuildUser(const ASetup: TSetup; const AIDToken: string; const AFetchUserInfo: TUserInfoFetch;
+      AForceUserInfo: Boolean = False): IIAM4DUser;
+    /// <summary>
+    /// User of the tokens of a login not yet stored. When it cannot be loaded, the session those
+    /// tokens opened is ended (EndUnstoredSession) and the error raised: the login fails
+    /// </summary>
+    function LoadUserForLogin(const ASetup: TSetup; const ATokens: TIAM4DTokens): IIAM4DUser;
     /// <summary>
     /// HTTP client and id_token validator created again with the current pinned keys
     /// </summary>
     procedure PinnedPublicKeysChanged;
-    /// <summary>
-    /// Validates an id_token received from the token endpoint (OpenID Connect Core 3.1.3.7):
-    /// signature (algorithm allow-list, alg=none refused) with the keys of the jwks_uri, iss equal to
-    /// the issuer of the discovery, aud containing client_id, azp required with several audiences and
-    /// equal to client_id when present, exp in the future and iat neither in the future nor older than
-    /// the request, both within the clock skew. Returns the claims (the caller frees them)
-    /// </summary>
-    /// <exception cref="EIAM4DSecurityValidationException">ecTokenInvalid: the id_token is not valid;
-    /// EIAM4DJWKSUnavailableException (ecDiscoveryFailed): the keys cannot be fetched</exception>
-    function VerifyIDToken(const AIDToken: string): TJSONObject;
-    /// <summary>
-    /// Checks the id_token of the code exchange: VerifyIDToken, then nonce of the flow and, when
-    /// max_age was sent, auth_time (OpenID Connect Core 3.1.3.7, points 11 and 13)
-    /// </summary>
-    procedure ValidateIDToken(const AIDToken: string; const AContext: TIAM4DOAuthContext);
-    /// <summary>
-    /// Checks the id_token of a grant without nonce (password, client credentials): VerifyIDToken.
-    /// An empty one is accepted (nothing to trust)
-    /// </summary>
-    procedure ValidateDirectIDToken(const AIDToken: string);
-    /// <summary>
-    /// Checks the id_token of a refresh (OpenID Connect Core 12.2): VerifyIDToken, then sub and aud
-    /// equal to the ones of APreviousIDToken and nonce absent or equal. A refresh response without
-    /// id_token is accepted
-    /// </summary>
-    procedure ValidateRefreshedIDToken(const AIDToken, APreviousIDToken: string);
-    /// <summary>
-    /// POSTs one token to the revocation endpoint; unsupported_token_type is not an error
-    /// (a server that cannot revoke access tokens: they expire)
-    /// </summary>
-    procedure RevokeToken(const AToken, ATokenTypeHint: string);
-    function EncodeFormParams(const AParams: TStrings): string;
-    procedure AddScopesIfMissing(const AScopes: TArray<string>);
-    /// <exception cref="EIAM4DException">Raised when response status is not 200 or 201</exception>
-    procedure EnsureResponseHTTP200OrFail(const AResponse: IHTTPResponse; const AContext: string);
-    procedure ClearAuthorizationContext;
-    procedure ClearTokens;
-    function RequestClientCredentialsToken: TIAM4DTokens;
+    // The flow parameters, and the OAuth context of the callback handler of the current setup (of AHandler)
+    procedure ClearAuthorizationContext; overload;
+    procedure ClearAuthorizationContext(const AHandler: IIAM4DCallbackHandler); overload;
+    // A login ended (code exchanged or refused): its parameters and context are wiped, only while
+    // they still hold AState. Takes FAuthStartLock: call it holding no other lock
+    procedure ClearEndedFlowContext(const AHandler: IIAM4DCallbackHandler; const AState: string); overload;
+    // The same with the handler of the current setup: for the closures of a flow, which must not
+    // reference its handler. A setup published meanwhile has a handler with no context yet
+    procedure ClearEndedFlowContext(const AState: string); overload;
+    function RequestClientCredentialsToken(const ASetup: TSetup): TIAM4DTokens;
     /// <exception cref="EIAM4DInvalidCredentialsException">Wrong username or password</exception>
     /// <exception cref="EIAM4DAccountNotFullySetUpException">A required action is pending</exception>
     /// <exception cref="EIAM4DAccountDisabledException">Account disabled</exception>
     function RequestPasswordToken(const AUserName, APassword: string): TIAM4DTokens;
     /// <summary>
-    /// Posts a form (application/x-www-form-urlencoded) and returns the response, whatever its
-    /// status. The form may hold a password, a secret or a refresh token: its encoded copies
-    /// and the lines of AParams are wiped after the request (AParams is left empty)
-    /// </summary>
-    function SendFormRequest(const AURL: string; const AParams: TStrings): IHTTPResponse;
-    /// <summary>
-    /// Posts a form to the token endpoint (SendFormRequest)
-    /// </summary>
-    function SendTokenRequest(const AParams: TStrings): IHTTPResponse;
-    /// <summary>
-    /// True for an OAuth2 invalid_grant answer (400/401), with its error_description
-    /// </summary>
-    function IsInvalidGrant(const AResponse: IHTTPResponse; out ADescription: string): Boolean;
-    /// <summary>
     /// Raises the exception of an invalid_grant answer of the password grant, if it is one
     /// </summary>
     procedure RaisePasswordGrantError(const AResponse: IHTTPResponse);
     /// <summary>
-    /// Ends a Keycloak session: POST of its refresh token to the end session endpoint
-    /// (back-channel: no browser cookies needed). A refresh token Keycloak refuses (invalid_grant:
-    /// revoked, expired, unknown) means there is nothing left to end: no exception
+    /// Ends the session a new login has replaced, by the refresh token StoreTokens returned (errors
+    /// ignored)
     /// </summary>
-    /// <exception cref="EIAM4DException">Any other answer, or the request fails (network)</exception>
-    procedure LogoutWithRefreshToken(const ARefreshToken: string);
+    procedure EndReplacedSession(const ASetup: TSetup; const ARefreshToken: string);
     /// <summary>
-    /// Ends the session of the stored tokens before a new login replaces them (errors ignored)
+    /// Ends on the server, with ARefreshToken, a session whose tokens the client does not store
+    /// (errors ignored): it would stay open until its idle timeout. ASession: the tokens of that
+    /// session as the client held them (for a refresh, the ones refreshed). Authorization Code: only
+    /// when MayEndUnstoredSession allows it. Other grants open no browser session, never shared:
+    /// always
     /// </summary>
-    procedure EndReplacedSession;
+    procedure EndUnstoredSession(const ASetup: TSetup; const ARefreshToken: string;
+      const ASession: TIAM4DTokens); overload;
+    /// <summary>EndUnstoredSession of the tokens of a login, with their own refresh token</summary>
+    procedure EndUnstoredSession(const ASetup: TSetup; const ATokens: TIAM4DTokens); overload;
     /// <summary>
-    /// Scopes back to the configured ones (a login adds openid)
+    /// A refresh whose response cannot be trusted (AError: id_token of another identity, at_hash
+    /// that does not bind it to its access token): the session of AGeneration is cleared first, so
+    /// no other call gets its tokens, then ended on the server with ARefreshToken, the one of the
+    /// response (EndUnstoredSession; ACurrent: the tokens refreshed). The caller raises AError
     /// </summary>
-    procedure ResetScopes;
+    procedure DropRefreshedSession(const ASetup: TSetup; AGeneration: Int64; const ARefreshToken: string;
+      const ACurrent: TIAM4DTokens; const AError: Exception);
     function StartAuthorizationFlowInternal(const AOptions: TIAM4DAuthRequestOptions): IAsyncPromise<string>;
-    function EffectiveMaxAge(const AOptions: TIAM4DAuthRequestOptions): Integer;
-    function BuildAuthURL(const AOptions: TIAM4DAuthRequestOptions): string;
-
-    procedure CreateCallbackHandler;
-    procedure InitializeOAuthContext;
-    procedure InitializeOAuthContextInternal;
+    // Under FAuthStartLock: registers the flow, builds its context, starts its server; returns the
+    // URL to open (outside the lock) and state of the flow
+    function StartAuthorizationFlowLocked(const AOptions: TIAM4DAuthRequestOptions; out AAuthURL: string;
+      out AHandler: IIAM4DCallbackHandler; out AFlowState: string): IAsyncTaskCompletionSource<string>;
+    procedure CancelAuthorizationFlowLocked;
+    function GenerateAuthURLLocked(const AOptions: TIAM4DAuthRequestOptions): string;
+    procedure InitializeOAuthContext(const ASetup: TSetup);
+    procedure InitializeOAuthContextInternal(const ASetup: TSetup);
+    procedure InitializeExternalFlow(const AOptions: TIAM4DAuthRequestOptions);
     function CompleteAuthorizationFlowInternal(const ACode, AState, AIss: string): TIAM4DTokens;
     /// <summary>
     /// Checks the state and exchanges the code; stores nothing
     /// </summary>
-    function ExchangeAuthorizationCode(const ACode, AState: string; const AContext: TIAM4DOAuthContext): TIAM4DTokens;
+    function ExchangeAuthorizationCode(const ASetup: TSetup; const ACode, AState: string;
+      const AContext: TIAM4DOAuthContext): TIAM4DTokens;
     /// <summary>
     /// Token exchange of StartAuthorizationFlowAsync, run on a worker thread
     /// </summary>
     procedure CompleteLocalAuthorizationFlow(const ASource: IAsyncTaskCompletionSource<string>;
       const ACode, AState, AKeycloakActionStatus: string);
     /// <summary>
-    /// Copies the OAuth context of ASource, if ASource is still the current flow
+    /// Copies the setup and the OAuth context of ASource, if ASource is still the current flow
     /// </summary>
-    function TryGetFlowContext(const ASource: IAsyncTaskCompletionSource<string>; out AContext: TIAM4DOAuthContext): Boolean;
+    function TryGetFlowContext(const ASource: IAsyncTaskCompletionSource<string>; out ASetup: TSetup;
+      out AContext: TIAM4DOAuthContext): Boolean;
     /// <summary>
     /// Detaches ASource from the client and stops the callback server, if ASource is still the current flow.
     /// AOnEnd runs under the same lock, before detaching: a cancel cannot slip in between.
     /// Returns False if ASource was already ended (cancelled, replaced or completed).
     /// </summary>
     function EndAuthorizationFlow(const ASource: IAsyncTaskCompletionSource<string>; const AOnEnd: TProc = nil): Boolean;
-    function IsValidStateFormat(const AState: string): Boolean;
+    // Starts AHandler under FCallbackServerLock
+    procedure StartCallbackServer(const AHandler: IIAM4DCallbackHandler);
+    // Stops AHandler, if listening, under FCallbackServerLock. AFlowEpoch: FFlowEpoch of the flow that
+    // ended, skipped when a newer flow registered since (it owns the server); -1: in any case
+    procedure StopCallbackServer(const AHandler: IIAM4DCallbackHandler; AFlowEpoch: Int64 = -1);
 
     procedure ConfigureInternal(const AConfig: TIAM4DClientConfig);
-    function GetAccessTokenInternal: string;
+    // Under FConfigLock
+    procedure ConfigureLocked(const AConfig: TIAM4DClientConfig);
+    /// <summary>
+    /// The tokens of the session, with a valid access token (refreshed when it expired). Access
+    /// token and id_token come from one read of the storage, or from one refresh: never from two sessions
+    /// </summary>
+    function GetSessionTokens(const ASetup: TSetup): TIAM4DTokens;
+    function GetAccessTokenInternal(const ASetup: TSetup): string;
     function GetUserInfoInternal: TJSONObject;
     procedure LogoutInternal;
-    procedure AuthenticateClientInternal;
     function GenerateAuthURL(const ALoginHint: string = ''; const AIdpHint: string = ''): string; overload;
     function GenerateAuthURL(const AOptions: TIAM4DAuthRequestOptions): string; overload;
   protected
@@ -307,6 +324,9 @@ type
     function GetIDTokenClaims: TIAM4DIDTokenClaims;
     function GetGrantedScopes: TArray<string>;
     function HasGrantedScope(const AScope: string): Boolean;
+    function GetUser: IIAM4DUser;
+    function LoadUser: IIAM4DUser;
+    function LoadUserAsync: IAsyncPromise<IIAM4DUser>;
     /// <summary>
     /// Configures the client and discovers OIDC endpoints via well-known URL.
     /// </summary>
@@ -339,7 +359,8 @@ type
     /// </summary>
     /// <exception cref="EIAM4DStateMismatchException">Raised when the state is unknown or already used</exception>
     /// <exception cref="EIAM4DSecurityValidationException">Raised when iss or the ID token are not valid</exception>
-    /// <exception cref="EIAM4DException">Raised when the token endpoint refuses the code</exception>
+    /// <exception cref="EIAM4DException">Raised when the token endpoint refuses the code, or the
+    /// callback mode is not cbmExternal</exception>
     function CompleteAuthorizationFlowAsync(const ACode, AState: string; const AIss: string = ''): IAsyncPromise<string>;
     /// <summary>
     /// Authenticates using Client Credentials flow.
@@ -383,7 +404,7 @@ type
     /// </summary>
     function AuthenticatePassword(const AUserName, APassword: string): string;
     /// <summary>
-    /// Completes Authorization Code flow synchronously.
+    /// Completes Authorization Code flow synchronously (cbmExternal only).
     /// </summary>
     function CompleteAuthorizationFlow(const ACode, AState: string; const AIss: string = ''): string;
     /// <summary>
@@ -409,9 +430,21 @@ type
     /// <summary>
     /// Creates a Keycloak client with specified callback mode and token storage.
     /// </summary>
+    /// <remarks>
+    /// ASSLValidator: the SSL certificate validator of every request of the client (nil: one of its
+    /// own, a TIAM4DSSLCertificateValidator). Its mode becomes the one of each configuration, the pins
+    /// of AddPinnedPublicKeys go into it: shared with any other component that uses it. Given, the
+    /// discovery document and the keys are always fetched through it, never from a cache shared with
+    /// other clients. A TIAM4DSSLCertificateValidator is held (ClaimValidationMode) from the first
+    /// configuration, in the mode of each: a configuration in another mode than a component holding it
+    /// raises EIAM4DInvalidConfigurationException. Not held before, nor after a configuration that
+    /// failed: clients created on one validator are configured in the same mode. Another
+    /// implementation gets SetValidationMode at each configuration
+    /// </remarks>
     constructor Create(
       const ACallbackMode: TIAM4DCallbackMode = cbmLocalServer;
-      const AStorage: IIAM4DTokenStorage = nil);
+      const AStorage: IIAM4DTokenStorage = nil;
+      const ASSLValidator: IIAM4DSSLCertificateValidator = nil);
     /// <summary>
     /// Destroys the client and cancels any pending authorization flows.
     /// </summary>
@@ -430,8 +463,18 @@ type
     procedure ClearPinnedPublicKeys;
 
     /// <summary>
-    /// Returns the SSL certificate validator (events, diagnostics). Pin keys through
-    /// AddPinnedPublicKeys of the client: it creates the HTTP clients again.
+    /// Returns the SSL certificate validator (events, diagnostics): the one given to the constructor
+    /// (TIAM4DClientConfigBuilder.WithSSLValidator), else one of its own. Pins changed on it, also by
+    /// another component sharing it, apply to the next request of the client. With one of its own
+    /// that had no pins, the keys of the id_tokens still come from the provider shared with other
+    /// clients until the next configuration: pin keys with AddPinnedPublicKeys and
+    /// ClearPinnedPublicKeys of the client, which create its id_token validator again. Its mode is
+    /// the one of the configuration, held while the client lives: a component given it in another
+    /// mode raises EIAM4DInvalidConfigurationException, and so does a new configuration of the
+    /// client in another mode while such a component holds it. Its SetValidationMode to another
+    /// mode raises it too: the mode changes with a configuration. Not held before the first
+    /// configuration, nor after one that failed: a component holding it in another mode meanwhile
+    /// makes the next configuration fail.
     /// </summary>
     function GetSSLValidator: IIAM4DSSLCertificateValidator;
     property SSLValidator: IIAM4DSSLCertificateValidator read GetSSLValidator;
@@ -441,6 +484,35 @@ type
     /// (TIAM4DClientConfigBuilder.Build and BuildAsync), no second task to wait for.
     /// </summary>
     procedure Configure(const AConfig: TIAM4DClientConfig);
+
+    /// <summary>
+    /// CreateHTTPClient, with the generation of the configuration it was created with (read in the
+    /// same lock). A pool of these clients reuses one only while HTTPClientGeneration is the same
+    /// </summary>
+    function CreateHTTPClientOf(out AGeneration: Integer): THTTPClient;
+    /// <summary>
+    /// Generation of the HTTP clients: a new configuration bumps it, and so does any change of the
+    /// pins of SSLValidator, also by another component sharing it (a connection a client keeps open
+    /// was checked against the pins of its time)
+    /// </summary>
+    function HTTPClientGeneration: Integer;
+    /// <summary>
+    /// False while SSLValidator is an implementation of your own with pins: their changes cannot be
+    /// seen, so no HTTP client of CreateHTTPClientOf may be reused, whatever HTTPClientGeneration
+    /// </summary>
+    function ReusesHTTPClients: Boolean;
+    /// <summary>
+    /// True when the current configuration has AllowInsecureHTTP and AURL has the host of its BaseURL
+    /// or of its issuer, from one read of the configuration; False before the first one. After a
+    /// configuration whose discovery failed the issuer is empty: only the host of BaseURL counts (that
+    /// configuration gives no access token: nothing is sent until a Configure succeeds).
+    /// A host counts only from a BaseURL or an issuer in plain http, one the client already sends its
+    /// credentials to in clear text: an https BaseURL does not cover http to its host. The host is
+    /// compared case-insensitive, the port is not compared. The Admin API clients created from this
+    /// client take it as the opt-in for their base URL: the opt-in of the configuration covers the
+    /// hosts it reaches in clear text, not another one
+    /// </summary>
+    function AllowsInsecureHTTPTo(const AURL: string): Boolean;
   end;
 
 implementation
@@ -448,22 +520,13 @@ implementation
 {TKeycloakClient}
 
 uses
-  System.StrUtils,
-  System.Math,
-  System.NetConsts,
   IAMClient4D.Common.Constants,
-  IAMClient4D.Security.JWT,
   IAMClient4D.Security.JWT.JWKS,
   IAMClient4D.Common.CryptoUtils,
   IAMClient4D.Common.SecureMemory,
-  IAMClient4D.Callback.Handler.Local,
   IAMClient4D.Callback.Handler.External,
-  IAMClient4D.Callback.Handler.AppRedirect,
   IAMClient4D.Storage.AESMemoryTokenStorage,
-  IAMClient4D.Common.PlatformUtils,
-  IAMClient4D.Discovery.Cache;
-
-function IDTokenClaims(const AIDToken: string): TJSONObject; forward;
+  IAMClient4D.Common.PlatformUtils;
 
 type
   TIAM4DPendingWork = class(TInterfacedObject, IIAM4DPendingWork)
@@ -537,16 +600,27 @@ end;
 
 { TIAM4DKeycloakClient }
 
-procedure TIAM4DKeycloakClient.AddScopesIfMissing(const AScopes: TArray<string>);
+function TIAM4DKeycloakClient.GetSetup: TSetup;
 begin
-  for var LScope: string in AScopes do
-    if FScopes.IndexOf(LScope) = -1 then
-      FScopes.Add(LScope);
+  FSetupLock.Acquire;
+  try
+    Result := FSetup;
+  finally
+    FSetupLock.Release;
+  end;
 end;
 
-procedure TIAM4DKeycloakClient.AuthenticateClientInternal;
+procedure TIAM4DKeycloakClient.PublishSetup(const ASetup: TSetup);
+var
+  LPrevious: TSetup;
 begin
-  RequestClientCredentialsToken;
+  FSetupLock.Acquire;
+  try
+    LPrevious := FSetup;
+    FSetup := ASetup;
+  finally
+    FSetupLock.Release;
+  end;
 end;
 
 // The *Async methods capture an interface reference, not Self: the client may be released
@@ -576,85 +650,29 @@ begin
     end);
 end;
 
-procedure TIAM4DKeycloakClient.ClearTokens;
+function TIAM4DKeycloakClient.GetUser: IIAM4DUser;
 begin
-  FTokenSaveLock.Acquire;
-  try
-    FTokenStorage.ClearTokens;
-    Inc(FTokenGeneration);
-  finally
-    FTokenSaveLock.Release;
-  end;
-  ClearAuthorizationContext;
-end;
-
-procedure TIAM4DKeycloakClient.ClearTokensOf(AGeneration: Int64);
-var
-  LCleared: Boolean;
-begin
-  FTokenSaveLock.Acquire;
-  try
-    LCleared := FTokenGeneration = AGeneration;
-    if LCleared then
-    begin
-      FTokenStorage.ClearTokens;
-      Inc(FTokenGeneration);
-    end;
-  finally
-    FTokenSaveLock.Release;
-  end;
-  if LCleared then
-    ClearAuthorizationContext;
-end;
-
-procedure TIAM4DKeycloakClient.StoreTokens(const ATokens: TIAM4DTokens);
-var
-  LTokens: TIAM4DTokens;
-begin
-  // RFC 6749 5.1: no scope in the answer = the requested ones. Kept with the tokens, so a later
-  // change of the requested scopes does not change what was granted
-  LTokens := ATokens;
-  if LTokens.Scope.Trim.IsEmpty then
-    LTokens.Scope := string.Join(' ', FScopes.ToStringArray);
-  FTokenSaveLock.Acquire;
-  try
-    FTokenStorage.SaveTokens(LTokens);
-    Inc(FTokenGeneration);
-  finally
-    FTokenSaveLock.Release;
-  end;
-end;
-
-function TIAM4DKeycloakClient.TryStoreTokens(const ATokens: TIAM4DTokens; AGeneration: Int64): Boolean;
-begin
-  FTokenSaveLock.Acquire;
-  try
-    Result := FTokenGeneration = AGeneration;
-    if Result then
-    begin
-      FTokenStorage.SaveTokens(ATokens);
-      Inc(FTokenGeneration);
-    end;
-  finally
-    FTokenSaveLock.Release;
-  end;
+  Result := FSession.GetUser;
 end;
 
 function TIAM4DKeycloakClient.GetIDTokenClaims: TIAM4DIDTokenClaims;
+var
+  LTokens: TIAM4DTokens;
+  LAccessTokenValid, LRefreshTokenValid: Boolean;
 begin
   Result := Default(TIAM4DIDTokenClaims);
-  if FTokenStorage.HasTokens then
-    Result := TIAM4DIDTokenClaims.FromIDToken(FTokenStorage.LoadTokens.IDToken);
+  if FSession.LoadStoredTokens(LTokens, LAccessTokenValid, LRefreshTokenValid, []) then
+    Result := TIAM4DIDTokenClaims.FromIDToken(LTokens.IDToken);
 end;
 
 function TIAM4DKeycloakClient.GetGrantedScopes: TArray<string>;
 var
   LTokens: TIAM4DTokens;
+  LAccessTokenValid, LRefreshTokenValid: Boolean;
 begin
   Result := nil;
-  if not FTokenStorage.HasTokens then
+  if not FSession.LoadStoredTokens(LTokens, LAccessTokenValid, LRefreshTokenValid, []) then
     Exit;
-  LTokens := FTokenStorage.LoadTokens;
   if LTokens.AccessToken.IsEmpty then
     Exit;
   // The requested scopes when the server sent none: set by StoreTokens at issue time
@@ -673,61 +691,96 @@ end;
 
 procedure TIAM4DKeycloakClient.InvalidateAccessToken(const AAccessToken: string);
 var
+  LSetup: TSetup;
   LTokens: TIAM4DTokens;
+  LEndSession: Boolean;
 begin
   if AAccessToken.IsEmpty then
     Exit;
-  // Same session: the generation stays, so a renewal in progress still stores its tokens
-  FTokenSaveLock.Acquire;
+  // Before the session lock (a leaf): the session is ended only at the endpoint of the
+  // configuration its tokens belong to
+  LSetup := GetSetup;
+  LEndSession := False;
   try
-    if not FTokenStorage.HasTokens then
-      Exit;
-    LTokens := FTokenStorage.LoadTokens;
-    if SecureStringEquals(LTokens.AccessToken, AAccessToken) then
-    begin
-      LTokens.AccessTokenExpiry := 0;
-      FTokenStorage.SaveTokens(LTokens);
-    end;
-  finally
-    FTokenSaveLock.Release;
-  end;
-end;
-
-function TIAM4DKeycloakClient.CurrentTokenGeneration: Int64;
-begin
-  FTokenSaveLock.Acquire;
-  try
-    Result := FTokenGeneration;
-  finally
-    FTokenSaveLock.Release;
+    FSession.ExpireAccessToken(LSetup, AAccessToken, LTokens, LEndSession);
+  except
+    if LEndSession then
+      EndUnstoredSession(LSetup, LTokens);
+    raise;
   end;
 end;
 
 procedure TIAM4DKeycloakClient.ClearAuthorizationContext;
+begin
+  ClearAuthorizationContext(GetSetup.CallbackHandler);
+end;
+
+procedure TIAM4DKeycloakClient.ClearAuthorizationContext(const AHandler: IIAM4DCallbackHandler);
 var
   LContext: TIAM4DOAuthContext;
 begin
-  SecureZeroString(FState);
-  SecureZeroString(FNonce);
-  SecureZeroString(FPKCEVerifier);
-  SecureZeroString(FPKCEChallenge);
+  FAuthParams.Clear;
 
-  if Assigned(FCallbackHandler) then
+  if Assigned(AHandler) then
   begin
     LContext.Clear;
     // Under the lock: a token exchange may be copying the context
     FAuthCompletionLock.Acquire;
     try
-      FCallbackHandler.SetOAuthContext(LContext);
+      AHandler.SetOAuthContext(LContext);
     finally
       FAuthCompletionLock.Release;
     end;
   end;
 end;
 
+procedure TIAM4DKeycloakClient.ClearEndedFlowContext(const AHandler: IIAM4DCallbackHandler; const AState: string);
+begin
+  if AState = '' then
+    Exit;
+  // Under the lock of every write of them: a login started meanwhile has another state and keeps them
+  FAuthStartLock.Acquire;
+  try
+    if (FAuthParams.State <> '') and SecureStringEquals(FAuthParams.State, AState) then
+      ClearAuthorizationContext(AHandler);
+  finally
+    FAuthStartLock.Release;
+  end;
+end;
+
+procedure TIAM4DKeycloakClient.ClearEndedFlowContext(const AState: string);
+begin
+  if AState = '' then
+    Exit;
+  FAuthStartLock.Acquire;
+  try
+    if (FAuthParams.State <> '') and SecureStringEquals(FAuthParams.State, AState) then
+      ClearAuthorizationContext;
+  finally
+    FAuthStartLock.Release;
+  end;
+end;
+
 procedure TIAM4DKeycloakClient.ConfigureInternal(const AConfig: TIAM4DClientConfig);
 begin
-  // Before anything changes: a refused configuration keeps the current one
+  FConfigLock.Acquire;
+  try
+    ConfigureLocked(AConfig);
+  finally
+    FConfigLock.Release;
+  end;
+end;
+
+procedure TIAM4DKeycloakClient.ConfigureLocked(const AConfig: TIAM4DClientConfig);
+var
+  LPrevious, LSetup: TSetup;
+  LOwnRequestsOnly: Boolean;
+begin
+  // Before anything changes: a refused configuration keeps the current one.
+  // No scheme, another scheme or a misspelled one (http:\\) would escape the checks on plain HTTP
+  if not TIAM4DClientConfig.IsWellFormedHTTPURL(AConfig.BaseURL) then
+    raise EIAM4DInvalidConfigurationException.CreateFmt('BaseURL %s is not an http:// or https:// URL with ' +
+      'a host.', [AConfig.BaseURL]);
   if not AConfig.AllowInsecureHTTP then
   begin
     if TIAM4DClientConfig.IsInsecureHTTPURL(AConfig.BaseURL) then
@@ -740,150 +793,115 @@ begin
         'for a test environment.', [AConfig.ExternalCallbackURL]);
   end;
 
-  FKeycloakConfig := AConfig;
-  // Issuer and keys of the previous configuration no longer apply
-  FIDTokenValidator := nil;
+  // Refused while a component given SSLValidator holds another mode: it would change under it.
+  // Held from the first configuration, in its mode: clients created on one validator and configured
+  // in the same mode do not refuse each other. Another implementation: its mode set, nil claim
+  if Assigned(FSSLModeClaim) then
+    (FSSLValidator as TIAM4DSSLCertificateValidator).ChangeClaimedValidationMode(FSSLModeClaim,
+      AConfig.SSLValidationMode)
+  else
+    FSSLModeClaim := TIAM4DSSLCertificateValidator.ClaimValidationModeOf(FSSLValidator,
+      AConfig.SSLValidationMode);
 
-  // The pooled clients keep the timeouts of the previous configuration
-  DiscardHTTPClients;
-
-  FSSLValidator.SetValidationMode(AConfig.SSLValidationMode);
-
-  ResetScopes;
-
-  ClearTokens;
-
-  if Assigned(FCallbackHandler) and FCallbackHandler.IsListening then
-    FCallbackHandler.Stop;
-
-  // A login waiting for the callback of the old handler can no longer complete: cancelled
-  FAuthCompletionLock.Acquire;
+  // A configuration that fails leaves the client not configured: it holds no mode either
   try
-    if Assigned(FAuthCompletionSource) then
-      FAuthCompletionSource.TrySetCancelled;
-    FAuthCompletionSource := nil;
-  finally
-    FAuthCompletionLock.Release;
+    // Under FConfigLock nobody else publishes: this is the current setup
+    LPrevious := GetSetup;
+    // Not configured until the discovery succeeds: no endpoint of the previous configuration is
+    // used with the credentials of this one, also when the discovery fails
+    Inc(FSetupGeneration);
+    LSetup := Default(TSetup);
+    LSetup.Config := AConfig;
+    LSetup.Scopes := TSetup.ScopesOf(AConfig);
+    LSetup.Generation := FSetupGeneration;
+    // From here a request of the previous configuration stores no tokens (StoreTokens)
+    FSession.SetTokenSetupGeneration(LSetup.Generation);
+    // Before the previous callback server is stopped: a login starting it meanwhile sees the change
+    // afterwards and stops it (StartAuthorizationFlowInternal)
+    PublishSetup(LSetup);
+    // Issuer and keys of the previous configuration no longer apply
+    FIDToken.SetIDTokenValidator(nil, LSetup.Generation);
+
+    // The pooled clients keep the timeouts of the previous configuration
+    FHTTP.DiscardHTTPClients(AConfig, LSetup.Generation);
+
+    FSession.ClearTokens;
+    // After a start in progress: it may be writing the context
+    FAuthStartLock.Acquire;
+    try
+      ClearAuthorizationContext(LPrevious.CallbackHandler);
+    finally
+      FAuthStartLock.Release;
+    end;
+
+    StopCallbackServer(LPrevious.CallbackHandler);
+
+    // A login waiting for the callback of the old handler can no longer complete: cancelled
+    FAuthCompletionLock.Acquire;
+    try
+      if Assigned(FAuthCompletionSource) then
+        FAuthCompletionSource.TrySetCancelled;
+      FAuthCompletionSource := nil;
+      FAuthSetup := Default(TSetup);
+    finally
+      FAuthCompletionLock.Release;
+    end;
+    LPrevious := Default(TSetup);
+
+    if AConfig.GrantType = gtAuthorizationCode then
+      LSetup.CallbackHandler := TIAM4DKeycloakAuthURL.CreateCallbackHandler(AConfig, FCallbackMode);
+
+    // Read once: pins set meanwhile on a shared validator do not split discovery and keys between
+    // the shared caches and this client
+    LOwnRequestsOnly := OwnRequestsOnly;
+    LSetup.Endpoints := FHTTP.FetchEndpoints(LSetup, LOwnRequestsOnly);
+
+    FIDToken.CreateIDTokenValidator(LSetup, FSSLValidator, LOwnRequestsOnly);
+    PublishSetup(LSetup);
+  except
+    FSSLModeClaim := nil;
+    raise;
   end;
-
-  FCallbackHandler := nil;
-
-  if FKeycloakConfig.GrantType = gtAuthorizationCode then
-    CreateCallbackHandler;
-
-  Self.InternalWellKnownFetchEndpoints;
-
-  CreateIDTokenValidator;
 end;
 
-procedure TIAM4DKeycloakClient.CreateIDTokenValidator;
-var
-  LHTTPConfig: TIAM4DHTTPClientConfig;
-  LJWKSProvider: TIAM4DJWKSProvider;
-  LJWKS: IIAM4DJWKSProvider;
-  LValidator: TIAM4DJWTValidator;
-  LValidatorRef: IIAM4DJWTValidator;
+function TIAM4DKeycloakClient.OwnRequestsOnly: Boolean;
 begin
-  // The keys are fetched like the other requests of the client: same SSL mode and pinned keys
-  // (the validator of the client), same timeouts
-  LHTTPConfig := TIAM4DHTTPClientConfig.FromClientConfig(FKeycloakConfig);
-  // Without pins: the provider of the process for this SSL mode and timeouts, whose keys the other
-  // clients of the realm already fetched (nil when TIAM4DSharedJWKSProviders is disabled)
-  LJWKS := nil;
-  if not FHasPinnedKeys then
-    LJWKS := TIAM4DSharedJWKSProviders.Acquire(LHTTPConfig, GetIssuer, GetJWKSUri);
-  if not Assigned(LJWKS) then
-  begin
-    LJWKSProvider := TIAM4DJWKSProvider.Create(LHTTPConfig, FSSLValidator);
-    LJWKS := LJWKSProvider;
-    // jwks_uri of the discovery document already fetched: no second discovery request. The
-    // provider caches the keys and refreshes them when Keycloak rotates them (unknown kid)
-    if not (GetIssuer.Trim.IsEmpty or GetJWKSUri.Trim.IsEmpty) then
-      LJWKSProvider.SetJWKSUri(GetIssuer, GetJWKSUri);
-  end;
-
-  // Empty issuer in the discovery document: every id_token is refused
-  LValidator := TIAM4DJWTValidator.Create(GetIssuer, FKeycloakConfig.ClientID, LJWKS, LHTTPConfig);
-  LValidatorRef := LValidator;
-  LValidatorRef.ClockSkewSeconds := IAM4D_AUTH_TIME_CLOCK_SKEW_SECONDS;
-  // The id_token was issued while the client waited for the token response: iat older than
-  // the clock skew plus the response timeout is not plausible
-  LValidator.SetIatMaxAge(IAM4D_AUTH_TIME_CLOCK_SKEW_SECONDS + Max(FKeycloakConfig.ResponseTimeout div 1000, 60));
-  // Each id_token is validated once: nothing to gain from keeping its claims
-  LValidator.SetTokenCacheEnabled(False);
-  // Keycloak access tokens (typ Bearer) are not ID tokens
-  LValidator.SetExpectedTokenType(IAM4D_KEYCLOAK_TOKEN_TYPE_ID);
-  FIDTokenValidator := LValidatorRef;
+  // Read now: also pins set on the validator itself (GetSSLValidator)
+  Result := FSSLValidatorGiven or FSSLValidator.HasPinnedPublicKeys;
 end;
 
 function TIAM4DKeycloakClient.CreateHTTPClient: THTTPClient;
-begin
-  Result := TIAM4DHTTPClientFactory.CreateHTTPClient(FKeycloakConfig, FSSLHelper);
-end;
-
-function TIAM4DKeycloakClient.ExecuteCallHTTP<T>(const AOperation: TFunc<THTTPClient, T>): T;
 var
-  LClient: THTTPClient;
   LGeneration: Integer;
 begin
-  // The lock covers only the pool: the request itself runs without it
-  LClient := AcquireHTTPClient(LGeneration);
-  try
-    Result := AOperation(LClient);
-  finally
-    ReleaseHTTPClient(LClient, LGeneration);
-  end;
+  Result := CreateHTTPClientOf(LGeneration);
+end;
+
+function TIAM4DKeycloakClient.CreateHTTPClientOf(out AGeneration: Integer): THTTPClient;
+begin
+  Result := FHTTP.CreateHTTPClientOf(AGeneration);
+end;
+
+function TIAM4DKeycloakClient.ReusesHTTPClients: Boolean;
+begin
+  Result := FHTTP.ReusesHTTPClients;
+end;
+
+function TIAM4DKeycloakClient.HTTPClientGeneration: Integer;
+begin
+  Result := FHTTP.HTTPClientGeneration;
+end;
+
+function TIAM4DKeycloakClient.AllowsInsecureHTTPTo(const AURL: string): Boolean;
+begin
+  // Flag, base URL and issuer of the same configuration
+  Result := GetSetup.AllowsInsecureHTTPTo(AURL);
 end;
 
 const
-  // Idle clients kept for reuse; more concurrent requests create extra clients, freed afterwards
-  IAM4D_HTTP_CLIENT_POOL_SIZE = 4;
-
-function TIAM4DKeycloakClient.AcquireHTTPClient(out AGeneration: Integer): THTTPClient;
-begin
-  FHTTPClientLock.Acquire;
-  try
-    AGeneration := FHTTPClientGeneration;
-    if FHTTPClientPool.Count > 0 then
-      Result := FHTTPClientPool.Pop
-    else
-      Result := Self.CreateHTTPClient;
-  finally
-    FHTTPClientLock.Release;
-  end;
-end;
-
-procedure TIAM4DKeycloakClient.ReleaseHTTPClient(AClient: THTTPClient; AGeneration: Integer);
-begin
-  FHTTPClientLock.Acquire;
-  try
-    if (AGeneration = FHTTPClientGeneration) and (FHTTPClientPool.Count < IAM4D_HTTP_CLIENT_POOL_SIZE) then
-    begin
-      FHTTPClientPool.Push(AClient);
-      AClient := nil;
-    end;
-  finally
-    FHTTPClientLock.Release;
-  end;
-  AClient.Free;
-end;
-
-procedure TIAM4DKeycloakClient.DiscardHTTPClients;
-var
-  LClients: TArray<THTTPClient>;
-  LClient: THTTPClient;
-begin
-  FHTTPClientLock.Acquire;
-  try
-    Inc(FHTTPClientGeneration);
-    LClients := FHTTPClientPool.ToArray;
-    FHTTPClientPool.Clear;
-  finally
-    FHTTPClientLock.Release;
-  end;
-  for LClient in LClients do
-    LClient.Free;
-end;
+  CONFIGURED_AGAIN_MESSAGE = 'The client was configured again while the login started: start it again.';
+  SESSION_CHANGED_DURING_USER_LOAD_MESSAGE =
+    'The session changed while its user was being loaded: call LoadUser again';
 
 procedure TIAM4DKeycloakClient.Configure(const AConfig: TIAM4DClientConfig);
 begin
@@ -904,181 +922,146 @@ end;
 
 constructor TIAM4DKeycloakClient.Create(
   const ACallbackMode: TIAM4DCallbackMode;
-  const AStorage: IIAM4DTokenStorage);
+  const AStorage: IIAM4DTokenStorage;
+  const ASSLValidator: IIAM4DSSLCertificateValidator);
+var
+  LStorage: IIAM4DTokenStorage;
 begin
   inherited Create();
 
   FCallbackMode := ACallbackMode;
 
-  FScopes := TStringList.Create;
-  FSSLValidator := TIAM4DSSLCertificateValidator.Create;
-  FSSLHelper := TIAM4DHTTPClientSSLHelper.Create(FSSLValidator);
+  // Locks first: a step below that raises (random key, storage) leaves Destroy what it needs. The
+  // session, with the token lock, comes last: until then it is nil, and Destroy only frees it
+  FSetupLock := TCriticalSection.Create;
+  FRefreshLock := TCriticalSection.Create;
+  FAuthCompletionLock := TCriticalSection.Create;
+  FAuthStartLock := TCriticalSection.Create;
+  FCallbackServerLock := TCriticalSection.Create;
+  FIDToken := TIAM4DKeycloakIDTokenVerifier.Create;
+  FConfigLock := TCriticalSection.Create;
+  FPendingWork := TIAM4DPendingWork.Create;
 
-  FHTTPClientPool := TStack<THTTPClient>.Create;
-  FHTTPClientLock := TCriticalSection.Create;
+  FSSLValidatorGiven := Assigned(ASSLValidator);
+  if FSSLValidatorGiven then
+    FSSLValidator := ASSLValidator
+  else
+    FSSLValidator := TIAM4DSSLCertificateValidator.Create;
+  // Its mode is held from the first configuration (ConfigureLocked)
+  FHTTP := TIAM4DKeycloakHTTP.Create(FSSLValidator);
 
   if AStorage = nil then
   begin
     var LKey32: TBytes := TIAM4DCryptoUtils.GenerateSecureRandomBytes(32);
     var LAAD: TBytes := TEncoding.UTF8.GetBytes('IAMClient4D/v1');
     try
-      FTokenStorage := TIAM4DAESMemoryTokenStorageRawKey32.Create(LKey32, LAAD);
+      LStorage := TIAM4DAESMemoryTokenStorageRawKey32.Create(LKey32, LAAD);
     finally
       // The storage keeps its own copy of the key
       SecureZero(LKey32);
     end;
   end
   else
-    FTokenStorage := AStorage;
+    LStorage := AStorage;
 
-  FRefreshLock := TCriticalSection.Create;
-  FTokenSaveLock := TCriticalSection.Create;
-  FAuthCompletionLock := TCriticalSection.Create;
-  FPendingWork := TIAM4DPendingWork.Create;
-
-  ClearTokens;
+  FSession := TIAM4DKeycloakSession.Create(LStorage);
+  FSession.ClearTokens;
 end;
 
 destructor TIAM4DKeycloakClient.Destroy;
 begin
+  // Also after a constructor that raised: each step uses only what was created
   // Stop the callback server first: no authorization code can arrive while the client is destroyed
-  if Assigned(FCallbackHandler) and FCallbackHandler.IsListening then
-    FCallbackHandler.Stop;
+  StopCallbackServer(FSetup.CallbackHandler);
 
   // A pending flow ends as cancelled: OnError is not raised while the owner is being destroyed
-  FAuthCompletionLock.Acquire;
-  try
-    if Assigned(FAuthCompletionSource) then
-      FAuthCompletionSource.TrySetCancelled;
-    FAuthCompletionSource := nil;
-  finally
-    FAuthCompletionLock.Release;
+  if Assigned(FAuthCompletionLock) then
+  begin
+    FAuthCompletionLock.Acquire;
+    try
+      if Assigned(FAuthCompletionSource) then
+        FAuthCompletionSource.TrySetCancelled;
+      FAuthCompletionSource := nil;
+      FAuthSetup := Default(TSetup);
+    finally
+      FAuthCompletionLock.Release;
+    end;
   end;
 
-  // A token exchange still running uses this object: wait for it (it discards its tokens)
+  // A token exchange still running uses this object: wait for it (it discards its tokens). No timeout:
+  // its requests end within the HTTP timeouts, and freeing the client before would leave it using freed fields
   if Assigned(FPendingWork) then
     FPendingWork.CloseAndWait;
 
-  FCallbackHandler := nil;
+  // The values of a login not completed are wiped, not just released
+  FAuthParams.Clear;
+  FSetup := Default(TSetup);
 
-  DiscardHTTPClients;
-  FHTTPClientPool.Free;
-  FHTTPClientLock.Free;
-
-  FSSLHelper.Free;
+  // Its pooled clients, pool and SSL helper
+  FHTTP.Free;
+  // The claim before the validator
+  FSSLModeClaim := nil;
   FSSLValidator := nil;
   FRefreshLock.Free;
-  FTokenSaveLock.Free;
   FAuthCompletionLock.Free;
-  FScopes.Free;
+  FAuthStartLock.Free;
+  FCallbackServerLock.Free;
+  FConfigLock.Free;
+  FSetupLock.Free;
+  // Last, after the SSL mode claim: releases the session (token storage, user) and the
+  // id_token validator
+  FSession.Free;
+  FIDToken.Free;
 
   inherited;
 end;
 
-procedure TIAM4DKeycloakClient.CreateCallbackHandler;
-begin
-  case FCallbackMode of
-    cbmLocalServer:
-      begin
-        FCallbackHandler := TIAM4DLocalCallbackHandler.Create(
-          FKeycloakConfig.CallbackPort,
-          IAM4D_OAUTH2_CALLBACK_DEFAULT_PATH,
-          FKeycloakConfig.AppActivation,
-          FKeycloakConfig.LoopbackRedirectHost);
-      end;
-
-    cbmExternal:
-      begin
-        FCallbackHandler := TIAM4DExternalCallbackHandler.Create(
-          FKeycloakConfig.ExternalCallbackURL);
-      end;
-
-    cbmAppRedirect:
-      begin
-        FCallbackHandler := TIAM4DAppRedirectCallbackHandler.Create(
-          FKeycloakConfig.ExternalCallbackURL);
-      end;
-  else
-    raise EIAM4DException.Create('Unsupported callback mode');
-  end;
-end;
-
-procedure TIAM4DKeycloakClient.InitializeOAuthContext;
+procedure TIAM4DKeycloakClient.InitializeOAuthContext(const ASetup: TSetup);
 var
   LContext: TIAM4DOAuthContext;
 begin
-  if not Assigned(FCallbackHandler) then
+  if not Assigned(ASetup.CallbackHandler) then
     raise EIAM4DException.Create('Callback handler not initialized');
 
-  LContext.State := FState;
-  LContext.Nonce := FNonce;
-  LContext.PKCEVerifier := FPKCEVerifier;
-  LContext.PKCEChallenge := FPKCEChallenge;
-  LContext.RedirectURI := FCallbackHandler.RedirectURI;
+  LContext.State := FAuthParams.State;
+  LContext.Nonce := FAuthParams.Nonce;
+  LContext.PKCEVerifier := FAuthParams.PKCEVerifier;
+  LContext.PKCEChallenge := FAuthParams.PKCEChallenge;
+  LContext.RedirectURI := ASetup.CallbackHandler.RedirectURI;
   // auth_time is checked against the max_age sent in this login
-  LContext.MaxAge := EffectiveMaxAge(FAuthOptions);
+  LContext.MaxAge := TIAM4DKeycloakAuthURL.EffectiveMaxAge(ASetup.Config, FAuthOptions);
   LContext.AuthRequestTime := DateTimeToUnix(TDateTime.NowUTC);
   // RFC 9207: the redirect must come from this issuer (required when the discovery says it sends iss)
-  LContext.Issuer := GetIssuer;
-  LContext.IssRequired := FWellKnownEndPoints.AuthorizationResponseIssParameterSupported;
+  LContext.Issuer := ASetup.Endpoints.Issuer;
+  LContext.IssRequired := ASetup.Endpoints.AuthorizationResponseIssParameterSupported;
 
   // Under the lock: a token exchange may be copying the context
   FAuthCompletionLock.Acquire;
   try
-    FCallbackHandler.SetOAuthContext(LContext);
+    ASetup.CallbackHandler.SetOAuthContext(LContext);
   finally
     FAuthCompletionLock.Release;
+    LContext.Clear;
   end;
 end;
 
-procedure TIAM4DKeycloakClient.InitializeOAuthContextInternal;
-
-  // 128 bits of the CSPRNG of the library as 32 hex characters (the format IsValidStateFormat expects)
-  function RandomHex128: string;
-  var
-    LBytes: TBytes;
-    LByte: Byte;
-  begin
-    Result := '';
-    LBytes := TIAM4DCryptoUtils.GenerateSecureRandomBytes(16);
-    for LByte in LBytes do
-      Result := Result + IntToHex(LByte, 2).ToLower;
-  end;
-
-begin
-  if FScopes.IndexOf(IAM4D_OAUTH2_SCOPE_OPENID) = -1 then
-    FScopes.Add(IAM4D_OAUTH2_SCOPE_OPENID);
-
-  FState := RandomHex128;
-  FNonce := RandomHex128;
-
-  GeneratePKCE;
-
-  InitializeOAuthContext;
-end;
-
-function TIAM4DKeycloakClient.IsValidStateFormat(const AState: string): Boolean;
-const
-  EXPECTED_LENGTH = 32;
-  VALID_CHARS = ['0'..'9', 'a'..'f', 'A'..'F'];
+procedure TIAM4DKeycloakClient.InitializeOAuthContextInternal(const ASetup: TSetup);
 var
-  I: Integer;
+  LParams: TIAM4DKeycloakAuthParams;
 begin
-  Result := False;
+  // Generated first: a Generate that raises leaves the previous login as it was, parameters and
+  // context together
+  LParams := TIAM4DKeycloakAuthParams.Generate;
+  // The values of the previous login are wiped, not just released
+  FAuthParams.Clear;
+  FAuthParams := LParams;
+  // FAuthParams holds them now: no other copy to wipe
+  LParams := Default(TIAM4DKeycloakAuthParams);
 
-  if AState.Length <> EXPECTED_LENGTH then
-    Exit;
-
-  for I := 1 to AState.Length do
-  begin
-    if not CharInSet(AState[I], VALID_CHARS) then
-      Exit;
-  end;
-
-  Result := True;
+  InitializeOAuthContext(ASetup);
 end;
 
-function TIAM4DKeycloakClient.ExchangeAuthorizationCode(const ACode, AState: string;
+function TIAM4DKeycloakClient.ExchangeAuthorizationCode(const ASetup: TSetup; const ACode, AState: string;
   const AContext: TIAM4DOAuthContext): TIAM4DTokens;
 begin
   if AState.Trim.IsEmpty then
@@ -1089,7 +1072,7 @@ begin
     raise EIAM4DException.Create(
       'No authorization flow is waiting for this callback: not started, already completed or cancelled.');
 
-  if not IsValidStateFormat(AState) then
+  if not TIAM4DKeycloakAuthURL.IsValidStateFormat(AState) then
     raise EIAM4DStateMismatchException.Create(
       'State parameter has invalid format - possible tampering detected.');
 
@@ -1097,46 +1080,74 @@ begin
     raise EIAM4DStateMismatchException.Create(
       'State mismatch in OAuth2 callback. Possible CSRF attack or session mix-up.');
 
-  Result := ExchangeCodeForTokens(ACode, AContext.PKCEVerifier);
+  Result := FHTTP.ExchangeCodeForTokens(ASetup, ACode, AContext.PKCEVerifier);
 
-  ValidateIDToken(Result.IDToken, AContext);
+  try
+    FIDToken.ValidateIDToken(ASetup, Result.IDToken, Result.AccessToken, AContext);
+  except
+    EndUnstoredSession(ASetup, Result);
+    raise;
+  end;
 end;
 
 function TIAM4DKeycloakClient.CompleteAuthorizationFlowInternal(const ACode, AState, AIss: string): TIAM4DTokens;
 var
+  LSetup: TSetup;
   LContext: TIAM4DOAuthContext;
+  LUser: IIAM4DUser;
 begin
-  if FKeycloakConfig.GrantType <> gtAuthorizationCode then
+  LSetup := GetSetup;
+  if LSetup.Config.GrantType <> gtAuthorizationCode then
     raise EIAM4DException.Create('CompleteAuthorizationFlow is only for Authorization Code grant type.');
 
-  if not Assigned(FCallbackHandler) then
-    raise EIAM4DException.Create('Callback handler not initialized: call StartAuthorizationFlowAsync or '
-      + 'InitializeAuthorizationFlow first.');
+  // The flows of the other modes are completed by their callback, which also ends them (promise,
+  // callback server): completed from here they would stay pending with their context still usable
+  if FCallbackMode <> cbmExternal then
+    raise EIAM4DException.Create(
+      'CompleteAuthorizationFlow can only be used with CallbackMode = cbmExternal. ' +
+      'A login started with StartAuthorizationFlowAsync() is completed by its callback.');
 
-  if FCallbackMode = cbmExternal then
-    LContext := (FCallbackHandler as TIAM4DExternalCallbackHandler).TakeContext(AState)
-  else
-    LContext := FCallbackHandler.GetOAuthContext;
-  // The application passes iss when it has it: a missing one is not refused here (the redirect
-  // URL is parsed by the application, which may not forward it)
-  if AIss <> '' then
-    LContext.CheckResponseIssuer(AIss);
-  Result := ExchangeAuthorizationCode(ACode, AState, LContext);
+  if not Assigned(LSetup.CallbackHandler) then
+    raise EIAM4DException.Create('Callback handler not initialized: the client is not configured.');
 
-  StoreTokens(Result);
+  // Taken with its state, atomically: the same callback twice exchanges the code once
+  LContext := (LSetup.CallbackHandler as TIAM4DExternalCallbackHandler).TakeContext(AState);
+  try
+    // The application passes iss when it has it: a missing one is not refused here (the redirect
+    // URL is parsed by the application, which may not forward it)
+    if AIss <> '' then
+      LContext.CheckResponseIssuer(AIss);
+    Result := ExchangeAuthorizationCode(LSetup, ACode, AState, LContext);
+  finally
+    // A context taken cannot be used again: the parameters of its login go too. A state that matched
+    // nothing (TakeContext took nothing) leaves the waiting login alone
+    ClearEndedFlowContext(LSetup.CallbackHandler, AState);
+    // The context taken: the last copy of its values
+    LContext.Clear;
+  end;
+  // The login completes with its user loaded, or fails
+  LUser := LoadUserForLogin(LSetup, Result);
 
-  if FCallbackMode = cbmExternal then
-    (FCallbackHandler as TIAM4DExternalCallbackHandler).ClearContext;
+  try
+    FSession.StoreTokens(LSetup, Result, LUser);
+  except
+    // Tokens not stored (e.g. a custom storage that fails): the session they opened is ended
+    EndUnstoredSession(LSetup, Result);
+    raise;
+  end;
 end;
 
 function TIAM4DKeycloakClient.TryGetFlowContext(const ASource: IAsyncTaskCompletionSource<string>;
-  out AContext: TIAM4DOAuthContext): Boolean;
+  out ASetup: TSetup; out AContext: TIAM4DOAuthContext): Boolean;
 begin
   FAuthCompletionLock.Acquire;
   try
-    Result := (FAuthCompletionSource = ASource) and Assigned(FCallbackHandler);
+    Result := (FAuthCompletionSource = ASource) and Assigned(FAuthSetup.CallbackHandler);
     if Result then
-      AContext := FCallbackHandler.GetOAuthContext;
+    begin
+      ASetup := FAuthSetup;
+      AContext := FAuthSetup.CallbackHandler.GetOAuthContext;
+    end;
   finally
     FAuthCompletionLock.Release;
   end;
@@ -1145,29 +1156,57 @@ end;
 procedure TIAM4DKeycloakClient.CompleteLocalAuthorizationFlow(const ASource: IAsyncTaskCompletionSource<string>;
   const ACode, AState, AKeycloakActionStatus: string);
 var
+  LSetup: TSetup;
   LContext: TIAM4DOAuthContext;
   LTokens: TIAM4DTokens;
+  LUser: IIAM4DUser;
   LError: Exception;
+  LUnstored: Boolean;
 begin
+  // True while the session of a loaded login is open on the server and its tokens are not stored
+  LUnstored := False;
   try
-    // A copy: a new flow or a cancel may rewrite the context during the exchange
-    if not TryGetFlowContext(ASource, LContext) then
+    // A copy: a new flow or a cancel may rewrite the context during the exchange. The setup the
+    // flow started with: its endpoints and handler, also after a new configuration
+    if not TryGetFlowContext(ASource, LSetup, LContext) then
       Exit;
 
-    LTokens := ExchangeAuthorizationCode(ACode, AState, LContext);
+    try
+      LTokens := ExchangeAuthorizationCode(LSetup, ACode, AState, LContext);
+    finally
+      // The code is exchanged or refused: the flow ends either way (its handler takes one callback).
+      // Its parameters and the context of the handler go before the promise settles, with the
+      // state of the flow, not of the callback
+      ClearEndedFlowContext(LSetup.CallbackHandler, LContext.State);
+      // The copy taken for the exchange: the last one of its values
+      LContext.Clear;
+    end;
+    // Outside the locks (it may call the UserInfo endpoint): the login completes with its user.
+    // On failure it ends the new session itself
+    LUser := LoadUserForLogin(LSetup, LTokens);
+    LUnstored := True;
 
     // Only a flow still current stores its tokens: after a cancel they are discarded
     if EndAuthorizationFlow(ASource,
       procedure
       begin
-        StoreTokens(LTokens);
+        FSession.StoreTokens(LSetup, LTokens, LUser);
+        LUnstored := False;
         FKeycloakActionStatus := AKeycloakActionStatus;
       end) then
-      ASource.TrySetResult(LTokens.AccessToken);
+      ASource.TrySetResult(LTokens.AccessToken)
+    else
+    begin
+      // Cancelled or replaced meanwhile
+      LUnstored := False;
+      EndUnstoredSession(LSetup, LTokens);
+    end;
   except
     on E: Exception do
     begin
       LError := Exception(AcquireExceptionObject);
+      if LUnstored then
+        EndUnstoredSession(LSetup, LTokens);
       // A flow already ended keeps its outcome (e.g. cancelled)
       if EndAuthorizationFlow(ASource) then
         ASource.TrySetException(LError)
@@ -1177,157 +1216,43 @@ begin
   end;
 end;
 
-function TIAM4DKeycloakClient.EncodeFormParams(const AParams: TStrings): string;
-var
-  LSB: TStringBuilder;
-  LIndex: Integer;
-begin
-  // Use TStringBuilder for O(n) performance instead of O(n²) string concatenation
-  LSB := TStringBuilder.Create;
-  try
-    for LIndex := 0 to AParams.Count - 1 do
-    begin
-      if LIndex > 0 then
-        LSB.Append('&');
-      LSB.Append(TNetEncoding.URL.Encode(AParams.Names[LIndex]))
-         .Append('=')
-         .Append(TNetEncoding.URL.Encode(AParams.ValueFromIndex[LIndex]));
-    end;
-    Result := LSB.ToString;
-  finally
-    // The builder's buffer holds the form too (password, secret, refresh token)
-    for LIndex := 0 to LSB.Length - 1 do
-      LSB.Chars[LIndex] := #0;
-    LSB.Free;
-  end;
-end;
-
-procedure TIAM4DKeycloakClient.EnsureResponseHTTP200OrFail(const AResponse: IHTTPResponse; const AContext: string);
-const
-  // Keycloak's error JSON fits; a proxy's HTML error page is cut
-  MAX_BODY_IN_MESSAGE = 512;
-var
-  LBody: string;
-begin
-  if not (AResponse.StatusCode in [200, 201]) then
-  begin
-    // Redirects are not followed (TIAM4DHTTPClientFactory): say where the server pointed to
-    if (AResponse.StatusCode >= 300) and (AResponse.StatusCode <= 399) then
-      raise EIAM4DException.CreateFmt('%s failed: %d - redirect to "%s" not followed (check BaseURL and the proxy '
-        + 'in front of Keycloak)', [AContext, AResponse.StatusCode, AResponse.HeaderValue['Location']]);
-    LBody := AResponse.ContentAsString.Trim;
-    if LBody.IsEmpty then
-      LBody := AResponse.StatusText
-    else if LBody.Length > MAX_BODY_IN_MESSAGE then
-      LBody := LBody.Substring(0, MAX_BODY_IN_MESSAGE) + '...';
-    raise EIAM4DException.CreateFmt('%s failed: %d - %s', [AContext, AResponse.StatusCode, LBody]);
-  end;
-end;
-
-function TIAM4DKeycloakClient.ExchangeCodeForTokens(const ACode, ACodeVerifier: string): TIAM4DTokens;
-var
-  LParams: TStringList;
-  LJSONObj: TJSONObject;
-begin
-  LParams := TStringList.Create;
-  try
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_GRANT_TYPE, IAM4D_OAUTH2_GRANT_TYPE_AUTHORIZATION_CODE);
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_ID, FKeycloakConfig.ClientID);
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_REDIRECT_URI, GetRedirectURI);
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_CODE, ACode);
-    if FKeycloakConfig.GrantType = gtAuthorizationCode then
-      LParams.AddPair(IAM4D_OAUTH2_PARAM_CODE_VERIFIER, ACodeVerifier);
-    if not (FKeycloakConfig.ClientSecret.Trim.IsEmpty) then
-      LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_SECRET, FKeycloakConfig.ClientSecret);
-
-    LJSONObj := PostToTokenEndpoint(LParams);
-    try
-      Result := TIAM4DTokens.FromJSONObject(LJSONObj);
-    finally
-      LJSONObj.Free;
-    end;
-  finally
-    LParams.Free;
-  end;
-end;
-
-procedure TIAM4DKeycloakClient.InternalWellKnownFetchEndpoints;
-var
-  LResponse: IHTTPResponse;
-  LJSONObj: TJSONObject;
-  LCacheKey: string;
-begin
-  // A client with pinned keys checks the certificate of its own discovery request
-  if not FHasPinnedKeys then
-  begin
-    LCacheKey := TIAM4DDiscoveryCache.KeyOf(GetRealmURL, FKeycloakConfig.SSLValidationMode);
-    if TIAM4DDiscoveryCache.TryGet(LCacheKey, FWellKnownEndPoints) then
-      Exit;
-  end;
-
-  LResponse := ExecuteCallHTTP<IHTTPResponse>(
-    function(AClient: THTTPClient): IHTTPResponse
-    begin
-      Result := TIAM4DHTTPClientFactory.Execute(AClient, sHTTPMethodGet,
-        GetRealmURL + '/.well-known/openid-configuration');
-    end);
-
-  // An answer that is not a discovery document; network errors keep their own exceptions
-  try
-    EnsureResponseHTTP200OrFail(LResponse, 'HTTP request');
-    LJSONObj := TIAM4DJSONUtils.SafeParseJSONObject(LResponse.ContentAsString, 'discovery document');
-  except
-    on E: EIAM4DException do
-      raise EIAM4DDiscoveryFailedException.Create(GetRealmURL + '/.well-known/openid-configuration', E.Message);
-  end;
-  try
-    FWellKnownEndPoints := TIAM4DWellKnownEndpoints.FromJSONObject(LJSONObj);
-  finally
-    LJSONObj.Free;
-  end;
-
-  // HTTPS realm: an endpoint of the discovery document in plain HTTP would send code, tokens or
-  // credentials in clear text
-  if GetRealmURL.ToLower.StartsWith('https://') then
-    for var LEndpoint in [FWellKnownEndPoints.AuthorizationEndpoint, FWellKnownEndPoints.TokenEndpoint,
-      FWellKnownEndPoints.UserInfoEndpoint, FWellKnownEndPoints.EndSessionEndpoint,
-      FWellKnownEndPoints.RevocationEndpoint, FWellKnownEndPoints.JWKSUri] do
-      if not (LEndpoint.Trim.IsEmpty or LEndpoint.Trim.ToLower.StartsWith('https://')) then
-        raise EIAM4DInvalidConfigurationException.Create(Format(
-          'Discovery document of %s has a plain HTTP endpoint: %s', [GetRealmURL, LEndpoint]));
-
-  if not FHasPinnedKeys then
-    TIAM4DDiscoveryCache.Put(LCacheKey, FWellKnownEndPoints);
-end;
-
-function TIAM4DKeycloakClient.EffectiveMaxAge(const AOptions: TIAM4DAuthRequestOptions): Integer;
-begin
-  if AOptions.MaxAge = IAM4D_MAX_AGE_CONFIGURED then
-    Result := FKeycloakConfig.MaxAge
-  else
-    Result := AOptions.MaxAge;
-end;
-
 function TIAM4DKeycloakClient.GenerateAuthURL(const ALoginHint: string; const AIdpHint: string): string;
 var
   LOptions: TIAM4DAuthRequestOptions;
 begin
-  // The options of InitializeAuthorizationFlow(AOptions), with these hints when given
-  LOptions := FAuthOptions;
-  if not ALoginHint.Trim.IsEmpty then
-    LOptions := LOptions.WithLoginHint(ALoginHint);
-  if not AIdpHint.Trim.IsEmpty then
-    LOptions := LOptions.WithIdpHint(AIdpHint);
-  Result := BuildAuthURL(LOptions);
+  FAuthStartLock.Acquire;
+  try
+    // The options of InitializeAuthorizationFlow(AOptions), with these hints when given
+    LOptions := FAuthOptions;
+    if not ALoginHint.Trim.IsEmpty then
+      LOptions := LOptions.WithLoginHint(ALoginHint);
+    if not AIdpHint.Trim.IsEmpty then
+      LOptions := LOptions.WithIdpHint(AIdpHint);
+    Result := TIAM4DKeycloakAuthURL.BuildAuthURL(GetSetup, LOptions, FAuthParams);
+  finally
+    FAuthStartLock.Release;
+  end;
 end;
 
 function TIAM4DKeycloakClient.GenerateAuthURL(const AOptions: TIAM4DAuthRequestOptions): string;
+begin
+  FAuthStartLock.Acquire;
+  try
+    Result := GenerateAuthURLLocked(AOptions);
+  finally
+    FAuthStartLock.Release;
+  end;
+end;
+
+function TIAM4DKeycloakClient.GenerateAuthURLLocked(const AOptions: TIAM4DAuthRequestOptions): string;
 var
+  LSetup: TSetup;
   LContext: TIAM4DOAuthContext;
 begin
-  Result := BuildAuthURL(AOptions);
+  LSetup := GetSetup;
+  Result := TIAM4DKeycloakAuthURL.BuildAuthURL(LSetup, AOptions, FAuthParams);
 
-  if EffectiveMaxAge(AOptions) = EffectiveMaxAge(FAuthOptions) then
+  if TIAM4DKeycloakAuthURL.EffectiveMaxAge(LSetup.Config, AOptions) = TIAM4DKeycloakAuthURL.EffectiveMaxAge(LSetup.Config, FAuthOptions) then
   begin
     FAuthOptions := AOptions;
     Exit;
@@ -1335,86 +1260,22 @@ begin
   FAuthOptions := AOptions;
   // Only the external mode opens the URL built here: a login of the local server or of the app
   // redirect keeps the max_age of the URL it opened (a weaker one here would relax its check)
-  if (not Assigned(FCallbackHandler)) or (FCallbackMode <> cbmExternal) then
+  if (not Assigned(LSetup.CallbackHandler)) or (FCallbackMode <> cbmExternal) then
     Exit;
 
-  // Another max_age: the context of this flow must check auth_time against it.
-  // Only while it still holds the state of the URL: a consumed context is not brought back
-  FAuthCompletionLock.Acquire;
+  // Another max_age: the context of this flow must check auth_time against it. Written only while
+  // it still holds the state of the URL, compared in the lock of the handler: a context consumed
+  // meanwhile by its callback (TakeContext) is not brought back. Under FAuthStartLock no other
+  // write keeps that state
+  LContext := LSetup.CallbackHandler.OAuthContext;
   try
-    LContext := FCallbackHandler.OAuthContext;
-    if LContext.IsValid and (LContext.State = FState) then
+    if LContext.IsValid and (LContext.State = FAuthParams.State) then
     begin
-      LContext.MaxAge := EffectiveMaxAge(AOptions);
-      FCallbackHandler.SetOAuthContext(LContext);
+      LContext.MaxAge := TIAM4DKeycloakAuthURL.EffectiveMaxAge(LSetup.Config, AOptions);
+      (LSetup.CallbackHandler as TIAM4DCallbackHandlerBase).ReplaceOAuthContext(FAuthParams.State, LContext);
     end;
   finally
-    FAuthCompletionLock.Release;
-  end;
-end;
-
-function TIAM4DKeycloakClient.BuildAuthURL(const AOptions: TIAM4DAuthRequestOptions): string;
-var
-  LParams: TStringList;
-  LIdpHint: string;
-  LPrompt: string;
-  LMaxAge: Integer;
-  LIndex: Integer;
-begin
-  if FKeycloakConfig.GrantType <> gtAuthorizationCode then
-    raise EIAM4DException.Create('GenerateAuthURL is only for the Authorization Code grant type.');
-
-  if FState.IsEmpty or FNonce.IsEmpty or FPKCEVerifier.IsEmpty or FPKCEChallenge.IsEmpty then
-    raise EIAM4DException.Create(
-      'OAuth2 parameters (state, nonce, PKCE) not initialized. ' +
-      'Call StartAuthorizationFlowAsync before GenerateAuthURL.');
-
-  LParams := TStringList.Create;
-  try
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_ID, FKeycloakConfig.ClientID);
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_REDIRECT_URI, GetRedirectURI);
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_RESPONSE_TYPE, IAM4D_OAUTH2_RESPONSE_TYPE_CODE);
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_SCOPE, string.Join(' ', FScopes.ToStringArray));
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_STATE, FState);
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_NONCE, FNonce);
-    if not AOptions.LoginHint.IsEmpty then
-      LParams.AddPair(IAM4D_OAUTH2_PARAM_LOGIN_HINT, AOptions.LoginHint);
-    // The options of the login replace the configured values, they do not add to them
-    if Length(AOptions.AcrValues) > 0 then
-      LParams.AddPair(IAM4D_OAUTH2_PARAM_ACR_VALUES, string.Join(' ', AOptions.AcrValues))
-    else if Length(FKeycloakConfig.AcrValues) > 0 then
-      LParams.AddPair(IAM4D_OAUTH2_PARAM_ACR_VALUES, string.Join(' ', FKeycloakConfig.AcrValues));
-    // The argument wins over the configured provider; IAM4D_IDP_HINT_NONE drops both
-    LIdpHint := AOptions.IdpHint;
-    if LIdpHint.IsEmpty then
-      LIdpHint := FKeycloakConfig.IdpHint;
-    if LIdpHint = IAM4D_IDP_HINT_NONE then
-      LIdpHint := '';
-    if not LIdpHint.IsEmpty then
-      LParams.AddPair(IAM4D_KEYCLOAK_PARAM_IDP_HINT, LIdpHint);
-    LPrompt := AOptions.Prompt;
-    if LPrompt.IsEmpty then
-      LPrompt := FKeycloakConfig.Prompt;
-    if not LPrompt.IsEmpty then
-      LParams.AddPair(IAM4D_OAUTH2_PARAM_PROMPT, LPrompt);
-    LMaxAge := EffectiveMaxAge(AOptions);
-    if LMaxAge <> IAM4D_MAX_AGE_NONE then
-      LParams.AddPair(IAM4D_OAUTH2_PARAM_MAX_AGE, IntToStr(LMaxAge));
-    if Length(AOptions.UILocales) > 0 then
-      LParams.AddPair(IAM4D_OAUTH2_PARAM_UI_LOCALES, string.Join(' ', AOptions.UILocales));
-    if not FKeycloakConfig.KeycloakAction.IsEmpty then
-      LParams.AddPair(IAM4D_KEYCLOAK_PARAM_KC_ACTION, FKeycloakConfig.KeycloakAction);
-    for LIndex := 0 to High(AOptions.ParameterNames) do
-      LParams.AddPair(AOptions.ParameterNames[LIndex], AOptions.ParameterValues[LIndex]);
-    if FKeycloakConfig.GrantType = gtAuthorizationCode then
-    begin
-      LParams.AddPair(IAM4D_OAUTH2_PARAM_CODE_CHALLENGE, FPKCEChallenge);
-      LParams.AddPair(IAM4D_OAUTH2_PARAM_CODE_CHALLENGE_METHOD, IAM4D_OAUTH2_CODE_CHALLENGE_METHOD_S256);
-    end;
-
-    Result := FWellKnownEndPoints.AuthorizationEndpoint + '?' + EncodeFormParams(LParams);
-  finally
-    LParams.Free;
+    LContext.Clear;
   end;
 end;
 
@@ -1422,6 +1283,7 @@ function TIAM4DKeycloakClient.EndAuthorizationFlow(const ASource: IAsyncTaskComp
   const AOnEnd: TProc): Boolean;
 var
   LHandler: IIAM4DCallbackHandler;
+  LEpoch: Int64;
 begin
   FAuthCompletionLock.Acquire;
   try
@@ -1433,13 +1295,45 @@ begin
     if Assigned(AOnEnd) then
       AOnEnd();
     FAuthCompletionSource := nil;
-    LHandler := FCallbackHandler;
+    // The callback server of the flow, not of a configuration published meanwhile
+    LHandler := FAuthSetup.CallbackHandler;
+    FAuthSetup := Default(TSetup);
+    // The epoch of this flow: it is the current one
+    LEpoch := TInterlocked.Read(FFlowEpoch);
   finally
     FAuthCompletionLock.Release;
   end;
 
-  if Assigned(LHandler) and LHandler.IsListening then
-    LHandler.Stop;
+  // Outside the lock, often on the thread of the code exchange: a flow started from now on owns the
+  // server, and this stop is skipped
+  StopCallbackServer(LHandler, LEpoch);
+end;
+
+procedure TIAM4DKeycloakClient.StartCallbackServer(const AHandler: IIAM4DCallbackHandler);
+begin
+  FCallbackServerLock.Acquire;
+  try
+    AHandler.Start;
+  finally
+    FCallbackServerLock.Release;
+  end;
+end;
+
+procedure TIAM4DKeycloakClient.StopCallbackServer(const AHandler: IIAM4DCallbackHandler; AFlowEpoch: Int64);
+begin
+  if not Assigned(AHandler) then
+    Exit;
+  FCallbackServerLock.Acquire;
+  try
+    // A flow registered since the one that ended: it may have found the server still listening and
+    // kept it. Registered after this check, its start waits for the stop and starts the server again
+    if (AFlowEpoch >= 0) and (TInterlocked.Read(FFlowEpoch) <> AFlowEpoch) then
+      Exit;
+    if AHandler.IsListening then
+      AHandler.Stop;
+  finally
+    FCallbackServerLock.Release;
+  end;
 end;
 
 function TIAM4DKeycloakClient.StartAuthorizationFlowAsync(const AIdpHint: string): IAsyncPromise<string>;
@@ -1462,11 +1356,80 @@ function TIAM4DKeycloakClient.StartAuthorizationFlowInternal(const AOptions: TIA
 var
   LSource: IAsyncTaskCompletionSource<string>;
   LAuthURL: string;
+  LHandler: IIAM4DCallbackHandler;
+  LPendingWork: IIAM4DPendingWork;
+  LFlowState: string;
+begin
+  // Two starts at the same time would write each other's state, nonce and PKCE verifier
+  FAuthStartLock.Acquire;
+  try
+    LSource := StartAuthorizationFlowLocked(AOptions, LAuthURL, LHandler, LFlowState);
+  finally
+    FAuthStartLock.Release;
+  end;
+
+  // Outside the lock: an OpenURLHandler may wait for the main thread (FMX on Android and iOS),
+  // which may be waiting for the lock in Configure or CancelAuthorizationFlow
+  try
+    if not TIAM4DPlatformUtils.OpenURL(LAuthURL) then
+      raise EIAM4DException.CreateFmt('Failed to open browser for authorization URL: %s', [LAuthURL]);
+  except
+    on E: Exception do
+    begin
+      // Its context only while it is still the current flow: a start or a configuration meanwhile
+      // owns the context now
+      FAuthStartLock.Acquire;
+      try
+        if EndAuthorizationFlow(LSource) then
+          ClearAuthorizationContext(LHandler);
+      finally
+        FAuthStartLock.Release;
+      end;
+      raise;
+    end;
+  end;
+
+  // The closures run on other threads and may outlive the client: they use Self only inside TryEnter/Leave
+  LPendingWork := FPendingWork;
+  // The user may never come back from the browser: Cancel on the returned operation ends the flow
+  LSource.Operation.OnCancelled(
+    procedure
+    begin
+      if not LPendingWork.TryEnter then
+        Exit;
+      try
+        // Too late once the tokens are stored: the flow completes normally
+        if EndAuthorizationFlow(LSource) then
+          try
+            // Before the promise settles: its handlers see the login ended
+            ClearEndedFlowContext(LFlowState);
+          finally
+            LSource.TrySetCancelled;
+          end;
+      finally
+        LPendingWork.Leave;
+      end;
+    end);
+
+  // No thread waits for the browser, and cancelling raises no exception
+  Result := TAsyncCore.FromOperation<string>(LSource.Operation);
+end;
+
+function TIAM4DKeycloakClient.StartAuthorizationFlowLocked(const AOptions: TIAM4DAuthRequestOptions;
+  out AAuthURL: string; out AHandler: IIAM4DCallbackHandler; out AFlowState: string): IAsyncTaskCompletionSource<string>;
+var
+  LSetup: TSetup;
+  LSource: IAsyncTaskCompletionSource<string>;
+  LAuthURL: string;
   LAuthScheme: string;
   LRedirectHandler: TIAM4DRedirectCallbackHandlerBase;
   LPendingWork: IIAM4DPendingWork;
+  LFlowState: string;
 begin
-  if FKeycloakConfig.GrantType <> gtAuthorizationCode then
+  // Set with the context, before the server starts: read by OnError
+  LFlowState := '';
+  LSetup := GetSetup;
+  if LSetup.Config.GrantType <> gtAuthorizationCode then
     raise EIAM4DException.Create('StartAuthorizationFlowAsync is only for Authorization Code grant type.');
 
   if not (FCallbackMode in [cbmLocalServer, cbmAppRedirect]) then
@@ -1474,23 +1437,34 @@ begin
       'StartAuthorizationFlowAsync can only be used with CallbackMode = cbmLocalServer or cbmAppRedirect. ' +
       'For external callbacks (web apps), use InitializeAuthorizationFlow() + GenerateAuthURL() + CompleteAuthorizationFlowAsync().');
 
+  // Not configured (or the last configuration failed)
+  if not Assigned(LSetup.CallbackHandler) then
+    raise EIAM4DException.Create('Callback handler not initialized: the client is not configured.');
+
   // The closures below complete this source, not the field: a later flow cannot be completed by them.
   // dmInline: its cancellation handler must not depend on the main thread.
   LSource := TAsyncTaskCompletionSource<string>.Create(TAsyncCallbackDispatchMode.dmInline);
 
   FAuthCompletionLock.Acquire;
   try
+    // Started before a configuration: it must not replace a flow of the new one
+    if GetSetup.Generation <> LSetup.Generation then
+      raise EIAM4DException.Create(CONFIGURED_AGAIN_MESSAGE);
     // A previous flow still waiting would never complete: cancel it before its context is replaced
     if Assigned(FAuthCompletionSource) then
       FAuthCompletionSource.TrySetCancelled;
     FAuthCompletionSource := LSource;
+    FAuthSetup := LSetup;
     FKeycloakActionStatus := '';
+    // After the cancel above, which stops the server with the epoch of the previous flow: from here
+    // the stop of a flow ended before this one is skipped
+    TInterlocked.Increment(FFlowEpoch);
   finally
     FAuthCompletionLock.Release;
   end;
 
   // The handler keeps these closures: they must not reference it, or neither would ever be freed
-  LRedirectHandler := FCallbackHandler as TIAM4DRedirectCallbackHandlerBase;
+  LRedirectHandler := LSetup.CallbackHandler as TIAM4DRedirectCallbackHandlerBase;
   // The closures run on other threads and may outlive the client: they use Self only inside TryEnter/Leave
   LPendingWork := FPendingWork;
 
@@ -1500,7 +1474,7 @@ begin
       if not LPendingWork.TryEnter then
         Exit;
       try
-        TTask.Run(
+        TAsyncCore.RunTask(
           procedure
           begin
             try
@@ -1531,7 +1505,13 @@ begin
           LCopy := EIAM4DException(AException).Clone
         else
           LCopy := EIAM4DCallbackHandlerException.Create(AException.Message);
-        LSource.TrySetException(LCopy);
+        try
+          // Before the promise settles: its handlers see the login ended. Run in a task of the
+          // handler (DispatchCallback), holding no lock of the client
+          ClearEndedFlowContext(LFlowState);
+        finally
+          LSource.TrySetException(LCopy);
+        end;
       finally
         LPendingWork.Leave;
       end;
@@ -1540,64 +1520,74 @@ begin
   try
     // Before the context: its max_age comes from the options
     FAuthOptions := AOptions;
-    InitializeOAuthContextInternal;
-    FCallbackHandler.Start;
+    InitializeOAuthContextInternal(LSetup);
+    // A buffer of its own: the closures keep it, and a shared one would keep the clears of the
+    // other holders from wiping theirs. The state is no secret once in the URL
+    LFlowState := FAuthParams.State;
+    UniqueString(LFlowState);
+    // After a stop of the server in progress (a flow ended on another thread)
+    StartCallbackServer(LSetup.CallbackHandler);
+    // A configuration published since LSetup was read may have stopped this server before it
+    // started: stopped here, nothing else would
+    if GetSetup.Generation <> LSetup.Generation then
+    begin
+      StopCallbackServer(LSetup.CallbackHandler);
+      raise EIAM4DException.Create(CONFIGURED_AGAIN_MESSAGE);
+    end;
 
-    LAuthURL := BuildAuthURL(AOptions);
+    LAuthURL := TIAM4DKeycloakAuthURL.BuildAuthURL(LSetup, AOptions, FAuthParams);
     if (not TIAM4DPlatformUtils.TryGetURIScheme(LAuthURL, LAuthScheme)) or
        (not (SameText(LAuthScheme, 'http') or SameText(LAuthScheme, 'https'))) then
       raise EIAM4DException.CreateFmt('Authorization URL must use HTTP(S): %s', [LAuthURL]);
-
-    if not TIAM4DPlatformUtils.OpenURL(LAuthURL) then
-      raise EIAM4DException.CreateFmt('Failed to open browser for authorization URL: %s', [LAuthURL]);
   except
     on E: Exception do
     begin
       EndAuthorizationFlow(LSource);
-      ClearAuthorizationContext;
+      // The context of this flow, not of a configuration published meanwhile
+      ClearAuthorizationContext(LSetup.CallbackHandler);
       raise;
     end;
   end;
 
-  // The user may never come back from the browser: Cancel on the returned operation ends the flow
-  LSource.Operation.OnCancelled(
-    procedure
-    begin
-      if not LPendingWork.TryEnter then
-        Exit;
-      try
-        // Too late once the tokens are stored: the flow completes normally
-        if EndAuthorizationFlow(LSource) then
-          LSource.TrySetCancelled;
-      finally
-        LPendingWork.Leave;
-      end;
-    end);
+  AAuthURL := LAuthURL;
+  AHandler := LSetup.CallbackHandler;
+  AFlowState := LFlowState;
+  Result := LSource;
+end;
 
-  // No thread waits for the browser, and cancelling raises no exception
-  Result := TAsyncCore.FromOperation<string>(LSource.Operation);
+procedure TIAM4DKeycloakClient.InitializeExternalFlow(const AOptions: TIAM4DAuthRequestOptions);
+var
+  LSetup: TSetup;
+begin
+  // The setup read under the lock: a configuration clears the context after publishing its setup,
+  // so a context built for a previous setup is cleared
+  FAuthStartLock.Acquire;
+  try
+    LSetup := GetSetup;
+    if LSetup.Config.GrantType <> gtAuthorizationCode then
+      raise EIAM4DException.Create('InitializeAuthorizationFlow is only for Authorization Code grant type.');
+
+    if FCallbackMode <> cbmExternal then
+      raise EIAM4DException.Create(
+        'InitializeAuthorizationFlow can only be used with CallbackMode = cbmExternal. ' +
+        'For local server mode (desktop apps), use StartAuthorizationFlowAsync() instead.');
+
+    // Before the context: its max_age comes from the options
+    FAuthOptions := AOptions;
+    InitializeOAuthContextInternal(LSetup);
+  finally
+    FAuthStartLock.Release;
+  end;
 end;
 
 procedure TIAM4DKeycloakClient.InitializeAuthorizationFlow;
 begin
-  if FKeycloakConfig.GrantType <> gtAuthorizationCode then
-    raise EIAM4DException.Create('InitializeAuthorizationFlow is only for Authorization Code grant type.');
-
-  if FCallbackMode <> cbmExternal then
-    raise EIAM4DException.Create(
-      'InitializeAuthorizationFlow can only be used with CallbackMode = cbmExternal. ' +
-      'For local server mode (desktop apps), use StartAuthorizationFlowAsync() instead.');
-
-  FAuthOptions := TIAM4DAuthRequestOptions.Create;
-  InitializeOAuthContextInternal;
+  InitializeExternalFlow(TIAM4DAuthRequestOptions.Create);
 end;
 
 procedure TIAM4DKeycloakClient.InitializeAuthorizationFlow(const AOptions: TIAM4DAuthRequestOptions);
 begin
-  InitializeAuthorizationFlow;
-  // Again, with the max_age of the options (same state, nonce and PKCE)
-  FAuthOptions := AOptions;
-  InitializeOAuthContext;
+  InitializeExternalFlow(AOptions);
 end;
 
 function TIAM4DKeycloakClient.CompleteAuthorizationFlowAsync(const ACode, AState, AIss: string): IAsyncPromise<string>;
@@ -1614,112 +1604,82 @@ end;
 
 function TIAM4DKeycloakClient.GenerateLogoutURL(const APostLogoutRedirectURI, AState: string): string;
 var
-  LParams: TStringList;
+  LSetup: TSetup;
   LTokens: TIAM4DTokens;
-  LScheme: string;
-begin
-  if FWellKnownEndPoints.EndSessionEndpoint.Trim.IsEmpty then
-    raise EIAM4DException.Create('The discovery document has no end session endpoint');
-  if not APostLogoutRedirectURI.Trim.IsEmpty then
-  begin
-    if (not TIAM4DPlatformUtils.TryGetURIScheme(APostLogoutRedirectURI, LScheme)) or
-       (not (SameText(LScheme, 'http') or SameText(LScheme, 'https'))) then
-      raise EIAM4DInvalidConfigurationException.CreateFmt(
-        'post_logout_redirect_uri must use HTTP(S): %s', [APostLogoutRedirectURI]);
-    if (not FKeycloakConfig.AllowInsecureHTTP) and TIAM4DClientConfig.IsInsecureHTTPURL(APostLogoutRedirectURI) then
-      raise EIAM4DInvalidConfigurationException.CreateFmt(
-        'post_logout_redirect_uri in plain HTTP to a host other than the loopback: %s ' +
-        '(WithAllowInsecureHTTP: tests only)', [APostLogoutRedirectURI]);
-  end;
-
-  // Without tokens: no id_token_hint (Keycloak then asks the user to confirm)
-  LTokens := Default(TIAM4DTokens);
-  if FTokenStorage.HasTokens then
-    LTokens := FTokenStorage.LoadTokens;
-
-  LParams := TStringList.Create;
-  try
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_ID, FKeycloakConfig.ClientID);
-    if not LTokens.IDToken.Trim.IsEmpty then
-      LParams.AddPair(IAM4D_OAUTH2_PARAM_ID_TOKEN_HINT, LTokens.IDToken);
-
-    if not (APostLogoutRedirectURI.Trim.IsEmpty) then
-      LParams.AddPair(IAM4D_OAUTH2_PARAM_POST_LOGOUT_REDIRECT_URI, APostLogoutRedirectURI);
-    if not AState.Trim.IsEmpty then
-      LParams.AddPair(IAM4D_OAUTH2_PARAM_STATE, AState);
-    Result := FWellKnownEndPoints.EndSessionEndpoint + '?' + EncodeFormParams(LParams);
-  finally
-    LParams.Free;
-  end;
-end;
-
-procedure TIAM4DKeycloakClient.GeneratePKCE;
-begin
-  TIAM4DPKCEGenerator.Generate(FPKCEVerifier, FPKCEChallenge);
-end;
-
-function TIAM4DKeycloakClient.GetAccessTokenInternal: string;
-var
-  LRefreshedTokens: TIAM4DTokens;
   LGeneration: Int64;
-  LStored: Boolean;
+  LAccessTokenValid, LRefreshTokenValid: Boolean;
 begin
-  // Another thread may clear the tokens between the check and the load (Logout, refused refresh):
-  // an empty token takes the locked path
-  if FTokenStorage.IsAccessTokenValid then
+  LSetup := GetSetup;
+  // Arguments and configuration first: their errors are not hidden by one of the storage
+  TIAM4DKeycloakAuthURL.CheckLogoutURLArgs(LSetup, APostLogoutRedirectURI);
+  FSession.TryLoadTokensOf(LSetup, LTokens, LGeneration, LAccessTokenValid, LRefreshTokenValid, []);
+  Result := TIAM4DKeycloakAuthURL.BuildLogoutURL(LSetup, LTokens.IDToken, APostLogoutRedirectURI, AState);
+end;
+
+function TIAM4DKeycloakClient.GetAccessTokenInternal(const ASetup: TSetup): string;
+begin
+  Result := GetSessionTokens(ASetup).AccessToken;
+end;
+
+function TIAM4DKeycloakClient.GetSessionTokens(const ASetup: TSetup): TIAM4DTokens;
+var
+  LTokens: TIAM4DTokens;
+  LGeneration, LLoadedGeneration: Int64;
+  LStored, LAccessTokenValid, LRefreshTokenValid: Boolean;
+
+  // A storage that cannot be read raises, the session already ended (LoadTokensLocked); the tokens
+  // of another configuration raise and are not touched
+  function LoadOwnTokens(AReads: TValidityReads): Boolean;
   begin
-    Result := FTokenStorage.LoadTokens.AccessToken;
-    if not Result.IsEmpty then
-      Exit;
+    Result := FSession.TryLoadTokensOf(ASetup, LTokens, LLoadedGeneration, LAccessTokenValid, LRefreshTokenValid, AReads);
   end;
+
+begin
+  // Only tokens of ASetup: the caller may send the access token to an endpoint of ASetup
+  // (UserInfo). Validity read with the tokens: those of another login are not judged by these
+  if LoadOwnTokens([vrAccess]) and LAccessTokenValid and not LTokens.AccessToken.IsEmpty then
+    Exit(LTokens);
 
   FRefreshLock.Acquire;
   try
     // Logins save without this lock: the generation tells whether one did during the refresh
-    LGeneration := CurrentTokenGeneration;
-    if FTokenStorage.IsAccessTokenValid then
-    begin
-      Result := FTokenStorage.LoadTokens.AccessToken;
-      if not Result.IsEmpty then
-        Exit;
-    end;
+    LGeneration := FSession.CurrentTokenGeneration;
+    if LoadOwnTokens([vrAccess]) and LAccessTokenValid and not LTokens.AccessToken.IsEmpty then
+      Exit(LTokens);
 
-    case FKeycloakConfig.GrantType of
+    case ASetup.Config.GrantType of
       gtAuthorizationCode, gtPassword:
         begin
-          if FTokenStorage.IsRefreshTokenValid then
+          // The refresh token of a configuration published meanwhile never goes to the token
+          // endpoint of ASetup, with its credentials (TryLoadTokensOf raises)
+          if LoadOwnTokens([vrRefresh]) and LRefreshTokenValid then
           begin
-            var LCurrentTokens := FTokenStorage.LoadTokens;
+            // The generation read with these tokens: a login stored before the load is the one
+            // refreshed, its result is stored
+            LGeneration := LLoadedGeneration;
+            var LCurrentTokens := LTokens;
             try
-              LRefreshedTokens := RefreshTokensInternal(LCurrentTokens, LGeneration, LStored);
-              Result := LRefreshedTokens.AccessToken;
+              Result := RefreshTokensInternal(ASetup, LCurrentTokens, LGeneration, LStored);
               if not LStored then
               begin
-                // Another login came first: its access token, never the one of the old session
-                Result := '';
-                if FTokenStorage.IsAccessTokenValid then
-                  Result := FTokenStorage.LoadTokens.AccessToken;
-                if Result.IsEmpty then
+                // Another login came first: its tokens, never those of the old session, and
+                // only if of ASetup (the caller may send the access token to an endpoint of ASetup)
+                Result := Default(TIAM4DTokens);
+                if LoadOwnTokens([vrAccess]) and LAccessTokenValid then
+                  Result := LTokens;
+                if Result.AccessToken.IsEmpty then
                   raise EIAM4DException.Create('The session changed while its tokens were being refreshed: '
                     + 'call GetAccessToken again');
               end;
             except
-              // Keycloak refused the refresh token: the session is over. After a network error,
-              // a timeout or a server error the tokens stay and the next call refreshes them.
-              // A login saved meanwhile is not the refused session: it stays (ClearTokensOf)
+              // Keycloak refused the refresh token: the session is over. A login saved meanwhile is
+              // not the refused session: it stays (ClearTokensOf). After a network error, a timeout
+              // or a server error the tokens stay and the next call refreshes them. The errors that
+              // come after the answer of Keycloak (id_token, storage) leave the session as
+              // RefreshTokensInternal says
               on E: EIAM4DRefreshTokenExpiredException do
               begin
-                ClearTokensOf(LGeneration);
-                raise;
-              end;
-              // Signing keys not reachable while checking the id_token: like a network error,
-              // the tokens stay (RefreshTokensInternal keeps the new ones without that id_token)
-              on E: EIAM4DJWKSUnavailableException do
-                raise;
-              // The refreshed id_token is not valid: the session can no longer be trusted
-              on E: EIAM4DSecurityValidationException do
-              begin
-                ClearTokensOf(LGeneration);
+                FSession.ClearTokensOf(LGeneration);
                 raise;
               end;
             end;
@@ -1731,24 +1691,23 @@ begin
       gtClientCredentials:
         begin
           try
-            var LNewTokens := Self.RequestClientCredentialsToken;
-            Result := LNewTokens.AccessToken;
+            Result := Self.RequestClientCredentialsToken(ASetup);
           except
             on E: EIAM4DException do
             begin
               // Kept as is: e.g. EIAM4DNetworkTimeoutException
-              ClearTokensOf(LGeneration);
+              FSession.ClearTokensOf(LGeneration);
               raise;
             end;
             on E: Exception do
             begin
-              ClearTokensOf(LGeneration);
+              FSession.ClearTokensOf(LGeneration);
               raise EIAM4DException.Create('Failed to re-authenticate client for a new access token: ' + E.Message);
             end;
           end;
         end;
     else
-      raise EIAM4DException.Create('Unsupported grant type in GetAccessTokenInternal');
+      raise EIAM4DException.Create('Unsupported grant type in GetSessionTokens');
     end;
   finally
     FRefreshLock.Release;
@@ -1780,36 +1739,21 @@ begin
 end;
 
 function TIAM4DKeycloakClient.GetIsAuthenticated: Boolean;
+var
+  LGrantType: TIAM4DGrantType;
 begin
-  if not FTokenStorage.HasTokens then
-  begin
-    Result := False;
-    Exit;
-  end;
-
-  case FKeycloakConfig.GrantType of
-    gtAuthorizationCode, gtPassword:
-      Result := FTokenStorage.IsRefreshTokenValid;
-    gtClientCredentials:
-      Result := FTokenStorage.IsAccessTokenValid;
-  else
-    Result := False;
-  end;
+  LGrantType := GetSetup.Config.GrantType;
+  Result := FSession.IsAuthenticated(LGrantType);
 end;
 
 function TIAM4DKeycloakClient.GetIssuer: string;
 begin
-  Result := FWellKnownEndPoints.Issuer;
+  Result := GetSetup.Endpoints.Issuer;
 end;
 
 function TIAM4DKeycloakClient.GetJWKSUri: string;
 begin
-  Result := FWellKnownEndPoints.JWKSUri;
-end;
-
-function TIAM4DKeycloakClient.GetRealmURL: string;
-begin
-  Result := FKeycloakConfig.BaseURL.TrimRight(['/']) + '/realms/' + FKeycloakConfig.Realm;
+  Result := GetSetup.Endpoints.JWKSUri;
 end;
 
 function TIAM4DKeycloakClient.GetKeycloakActionStatus: string;
@@ -1824,57 +1768,64 @@ end;
 
 function TIAM4DKeycloakClient.GetRedirectURI: string;
 begin
-  if FKeycloakConfig.GrantType <> gtAuthorizationCode then
-  begin
-    Result := '';
-    Exit;
-  end;
+  Result := TSetup.RedirectURIOf(GetSetup);
+end;
 
-  if not Assigned(FCallbackHandler) then
-  begin
-    Result := '';
-    Exit;
+function TIAM4DKeycloakClient.FetchSessionUserInfo(const ASetup: TSetup; out AIDToken: string): TJSONObject;
+var
+  LTokens: TIAM4DTokens;
+begin
+  LTokens := GetSessionTokens(ASetup);
+  AIDToken := LTokens.IDToken;
+  try
+    Exit(FHTTP.FetchUserInfo(ASetup, LTokens.AccessToken));
+  except
+    // Refused before it expired (revoked, keys rotated): one more try with a renewed token. A
+    // refused refresh raises EIAM4DRefreshTokenExpiredException and clears the tokens
+    on EIAM4DSessionEndedException do
+      InvalidateAccessToken(LTokens.AccessToken);
   end;
+  LTokens := GetSessionTokens(ASetup);
+  AIDToken := LTokens.IDToken;
+  try
+    Result := FHTTP.FetchUserInfo(ASetup, LTokens.AccessToken);
+  except
+    // Refused again with a fresh token: the session is over. The session of this token: a login
+    // saved meanwhile, even between the two lines above, has another one and stays
+    on EIAM4DSessionEndedException do
+    begin
+      FSession.ClearTokensWith(LTokens.AccessToken);
+      raise;
+    end;
+  end;
+end;
 
-  Result := FCallbackHandler.RedirectURI;
+procedure TIAM4DKeycloakClient.CheckUserInfoSubject(const AUserInfo, AIDClaims: TJSONObject);
+begin
+  if AUserInfo.GetValue<string>('sub', '') <> AIDClaims.GetValue<string>('sub', '') then
+    raise EIAM4DSecurityValidationException.Create(
+      'UserInfo response rejected: its subject (sub) is not the one of the ID Token.', ecTokenInvalid);
 end;
 
 function TIAM4DKeycloakClient.GetUserInfoInternal: TJSONObject;
 var
-  LResponse: IHTTPResponse;
-  LAccessToken, LIDToken: string;
+  LSetup: TSetup;
+  LIDToken: string;
   LIDClaims: TJSONObject;
 begin
-  if FKeycloakConfig.GrantType = gtClientCredentials then
+  LSetup := GetSetup;
+  if LSetup.Config.GrantType = gtClientCredentials then
     raise EIAM4DException.Create('GetUserInfoInternal is not applicable for the Client Credentials grant type.');
 
-  LAccessToken := GetAccessTokenInternal;
-
-  LResponse := ExecuteCallHTTP<IHTTPResponse>(
-    function(AClient: THTTPClient): IHTTPResponse
-    var
-      LHeaders: TNetHeaders;
-    begin
-      SetLength(LHeaders, 1);
-      LHeaders[0].Name := IAM4D_HTTP_HEADER_AUTHORIZATION;
-      LHeaders[0].Value := IAM4D_HTTP_HEADER_AUTHORIZATION_BEARER + LAccessToken;
-      Result := TIAM4DHTTPClientFactory.Execute(AClient, sHTTPMethodGet, FWellKnownEndPoints.UserInfoEndpoint,
-        nil, LHeaders);
-    end);
-
-  EnsureResponseHTTP200OrFail(LResponse, 'User info');
-
-  Result := TIAM4DJSONUtils.SafeParseJSONObject(LResponse.ContentAsString, 'UserInfo response');
+  Result := FetchSessionUserInfo(LSetup, LIDToken);
   try
-    // OpenID Connect Core 5.3.2: the sub of the UserInfo response is the one of the ID Token
-    LIDToken := FTokenStorage.LoadTokens.IDToken;
+    // OpenID Connect Core 5.3.2: the sub of the UserInfo response is the one of the ID Token, the
+    // one stored with the access token sent: a login stored meanwhile has another subject
     if not LIDToken.Trim.IsEmpty then
     begin
       LIDClaims := IDTokenClaims(LIDToken);
       try
-        if Result.GetValue<string>('sub', '') <> LIDClaims.GetValue<string>('sub', '') then
-          raise EIAM4DSecurityValidationException.Create(
-            'UserInfo response rejected: its subject (sub) is not the one of the ID Token.', ecTokenInvalid);
+        CheckUserInfoSubject(Result, LIDClaims);
       finally
         LIDClaims.Free;
       end;
@@ -1885,42 +1836,212 @@ begin
   end;
 end;
 
+function TIAM4DKeycloakClient.BuildUser(const ASetup: TSetup; const AIDToken: string;
+  const AFetchUserInfo: TUserInfoFetch; AForceUserInfo: Boolean): IIAM4DUser;
+var
+  LOptions: TIAM4DUserOptions;
+  LIDToken: string;
+  LIDClaims, LUserInfo, LMerged: TJSONObject;
+begin
+  Result := nil;
+  // No id_token, no identity to bind the data to
+  if AIDToken.Trim.IsEmpty then
+    Exit;
+  LOptions := ASetup.Config.UserOptions;
+  LIDToken := AIDToken;
+  LIDClaims := IDTokenClaims(LIDToken);
+  try
+    // The id_token is for this client: the access token stays opaque here
+    if (LOptions.LoadMode = ulmTokenOnly) or (not AForceUserInfo and LOptions.UseToken(LIDClaims)) then
+      Exit(TIAM4DUserFactory.FromClaims(LIDClaims, LIDClaims, LOptions.ClaimMap, usIDToken));
+
+    LUserInfo := AFetchUserInfo(LIDToken);
+    try
+      // A newer id_token of the session (a refresh during the request): the user is of that one
+      if LIDToken <> AIDToken then
+      begin
+        FreeAndNil(LIDClaims);
+        LIDClaims := IDTokenClaims(LIDToken);
+      end;
+      CheckUserInfoSubject(LUserInfo, LIDClaims);
+      // Data of the person from UserInfo, what only the id_token has kept; identity, auth_time and
+      // roles stay the ones of the id_token
+      LMerged := TIAM4DUserFactory.MergeClaims(LIDClaims, LUserInfo);
+      try
+        Result := TIAM4DUserFactory.FromClaims(LMerged, LIDClaims, LOptions.ClaimMap, usUserInfo);
+      finally
+        LMerged.Free;
+      end;
+    finally
+      LUserInfo.Free;
+    end;
+  finally
+    LIDClaims.Free;
+  end;
+end;
+
+function TIAM4DKeycloakClient.LoadUserForLogin(const ASetup: TSetup; const ATokens: TIAM4DTokens): IIAM4DUser;
+var
+  LAccessToken: string;
+  LSetup: TSetup;
+begin
+  if ASetup.Config.GrantType = gtClientCredentials then
+    Exit(nil);
+  LAccessToken := ATokens.AccessToken;
+  // The closure needs a variable of its own: a const parameter cannot be captured
+  LSetup := ASetup;
+  try
+    // The access token of this login, not the stored one (of the previous session, if any)
+    Result := BuildUser(ASetup, ATokens.IDToken,
+      function(var AIDToken: string): TJSONObject
+      begin
+        Result := FHTTP.FetchUserInfo(LSetup, LAccessToken);
+      end);
+  except
+    EndUnstoredSession(ASetup, ATokens);
+    raise;
+  end;
+end;
+
+procedure TIAM4DKeycloakClient.EndUnstoredSession(const ASetup: TSetup; const ARefreshToken: string;
+  const ASession: TIAM4DTokens);
+begin
+  if ARefreshToken.Trim.IsEmpty then
+    Exit;
+  try
+    // Decided before the request, outside the lock: a login stored meanwhile may still share it
+    if (ASetup.Config.GrantType <> gtAuthorizationCode) or FSession.MayEndUnstoredSession(ASession) then
+      FHTTP.LogoutWithRefreshToken(ASetup, ARefreshToken);
+  except
+    // The operation fails or ends anyway: the session ends at its idle timeout
+  end;
+end;
+
+procedure TIAM4DKeycloakClient.EndUnstoredSession(const ASetup: TSetup; const ATokens: TIAM4DTokens);
+begin
+  EndUnstoredSession(ASetup, ATokens.RefreshToken, ATokens);
+end;
+
+procedure TIAM4DKeycloakClient.DropRefreshedSession(const ASetup: TSetup; AGeneration: Int64;
+  const ARefreshToken: string; const ACurrent: TIAM4DTokens; const AError: Exception);
+begin
+  // A login saved meanwhile stays (ClearTokensOf)
+  try
+    FSession.ClearTokensOf(AGeneration);
+  except
+    // AError is the one raised, with this one as context. The session is dropped all the same
+    // (DropSessionLocked): tokens the storage kept are never read again and do not stop its end
+    on EClear: Exception do
+      if AError is EIAM4DException then
+        EIAM4DException(AError).WithContext(IAM4D_CONTEXT_TOKEN_STORAGE_ERROR,
+          EClear.ClassName + ': ' + EClear.Message);
+  end;
+  EndUnstoredSession(ASetup, ARefreshToken, ACurrent);
+end;
+
+function TIAM4DKeycloakClient.LoadUser: IIAM4DUser;
+var
+  LSetup: TSetup;
+  LSession: Int64;
+  LTokens: TIAM4DTokens;
+begin
+  LSetup := GetSetup;
+  if LSetup.Config.GrantType = gtClientCredentials then
+    raise EIAM4DException.Create('LoadUser is not applicable for the Client Credentials grant type.');
+  // The id_token and the session it belongs to, in one lock
+  if not FSession.TryLoadSessionOf(LSetup, LTokens, LSession) then
+    raise EIAM4DRefreshTokenExpiredException.Create;
+
+  // An explicit reload reads UserInfo also in ulmAuto: the id_token may be older than the profile
+  Result := BuildUser(LSetup, LTokens.IDToken,
+    function(var AIDToken: string): TJSONObject
+    var
+      LIDToken: string;
+    begin
+      Result := FetchSessionUserInfo(LSetup, LIDToken);
+      try
+        // Session generations only grow: unchanged here, the tokens sent were of the session of
+        // LTokens. Changed (a login, a logout): the answer is of another one, not to be checked
+        // against this id_token
+        if not FSession.IsCurrentSession(LSession) then
+          raise EIAM4DException.Create(SESSION_CHANGED_DURING_USER_LOAD_MESSAGE);
+        // The id_token stored with the access token sent: newer after a refresh during the request
+        if not LIDToken.Trim.IsEmpty then
+          AIDToken := LIDToken;
+      except
+        Result.Free;
+        raise;
+      end;
+    end, True);
+  if not FSession.TryStoreUser(Result, LSession) then
+    raise EIAM4DException.Create(SESSION_CHANGED_DURING_USER_LOAD_MESSAGE);
+end;
+
+function TIAM4DKeycloakClient.LoadUserAsync: IAsyncPromise<IIAM4DUser>;
+var
+  LSelf: IIAM4DClient;
+begin
+  LSelf := Self;
+  Result := TAsyncCore.New<IIAM4DUser>(
+    function(const AOperation: IAsyncOperation): IIAM4DUser
+    begin
+      Result := LSelf.LoadUser;
+    end);
+end;
+
 procedure TIAM4DKeycloakClient.LogoutInternal;
 var
+  LSetup: TSetup;
   LTokens: TIAM4DTokens;
+  LGeneration: Int64;
+  LHasTokens, LAccessTokenValid, LRefreshTokenValid: Boolean;
   LResponse: IHTTPResponse;
+  LParams: TStringList;
 begin
   // Under the refresh lock: a refresh in progress ends first, and none saves tokens after the logout
   FRefreshLock.Acquire;
   try
+  LSetup := GetSetup;
+  LGeneration := NO_TOKEN_GENERATION;
   try
-    if FTokenStorage.HasTokens and (FKeycloakConfig.GrantType in [gtAuthorizationCode, gtPassword]) then
+    // Configuration, generation and tokens in one lock. Configured again since LSetup was read: the
+    // tokens of the new configuration are neither sent to the endpoints of LSetup nor cleared
+    // (LGeneration stays NO_TOKEN_GENERATION). A storage that cannot be read: cleared all the same
+    LHasTokens := FSession.TryLoadTokensOf(LSetup, LTokens, LGeneration, LAccessTokenValid, LRefreshTokenValid, []);
+    if LHasTokens and (LSetup.Config.GrantType in [gtAuthorizationCode, gtPassword]) then
     begin
-      LTokens := FTokenStorage.LoadTokens;
-      // With a refresh token: back-channel logout. A server-side GET of the end session URL
-      // carries no browser cookie, so Keycloak may not find the session it should end.
-      // A refresh token already expired here would be refused: that session is over anyway
+      // With a refresh token: back-channel logout. A server-side logout request carries no browser
+      // cookie, so Keycloak may not find the session it should end.
+      // Sent without a local expiry check (its buffer is for the refresh): an expired or revoked
+      // refresh token gets invalid_grant, which LogoutWithRefreshToken takes as a session over
       if not LTokens.RefreshToken.Trim.IsEmpty then
+        FHTTP.LogoutWithRefreshToken(LSetup, LTokens.RefreshToken)
+      else if LSetup.Config.GrantType = gtAuthorizationCode then
       begin
-        if FTokenStorage.IsRefreshTokenValid then
-          LogoutWithRefreshToken(LTokens.RefreshToken);
-      end
-      else if FKeycloakConfig.GrantType = gtAuthorizationCode then
-      begin
-        LResponse := ExecuteCallHTTP<IHTTPResponse>(
-          function(AClient: THTTPClient): IHTTPResponse
-          begin
-            Result := TIAM4DHTTPClientFactory.Execute(AClient, sHTTPMethodGet, GenerateLogoutURL());
-          end);
-        EnsureResponseHTTP200OrFail(LResponse, 'Logout');
+        // Without id_token_hint Keycloak answers 200 with a page asking the user to confirm, and the
+        // session stays: not a success
+        if LTokens.IDToken.Trim.IsEmpty then
+          raise EIAM4DException.Create('Logout: no refresh token and no id_token stored, the Keycloak ' +
+            'session cannot be ended without the browser (GenerateLogoutURL). The local tokens are cleared.');
+        // RP-Initiated Logout request as a form POST (the OP must accept GET and POST, 1.0 section 2):
+        // the id_token stays out of the URL, which servers and proxies log
+        LParams := TStringList.Create;
+        try
+          TIAM4DKeycloakAuthURL.AddLogoutParams(LSetup, LTokens.IDToken, '', '', LParams);
+          // Trimmed as in the check of AddLogoutParams
+          LResponse := FHTTP.SendFormRequest(LSetup, LSetup.Endpoints.EndSessionEndpoint.Trim, LParams);
+        finally
+          LParams.Free;
+        end;
+        TIAM4DKeycloakHTTP.EnsureResponseHTTP200OrFail(LResponse, 'Logout');
       end;
     end;
   finally
-    // The tokens go even when Keycloak cannot be reached: this client has no session any more
-    ClearTokens;
-    ResetScopes;
-    if Assigned(FCallbackHandler) and FCallbackHandler.IsListening then
-      FCallbackHandler.Stop;
+    // The tokens go even when Keycloak cannot be reached: this client has no session any more. A
+    // login stored meanwhile is another session, not ended here: it stays. A login in progress is
+    // not a session: its callback server stays (CancelAuthorizationFlow ends it)
+    if LGeneration <> NO_TOKEN_GENERATION then
+      FSession.ClearTokensOf(LGeneration);
   end;
   finally
     FRefreshLock.Release;
@@ -1951,46 +2072,12 @@ begin
     end);
 end;
 
-procedure TIAM4DKeycloakClient.RevokeToken(const AToken, ATokenTypeHint: string);
-var
-  LParams: TStringList;
-  LResponse: IHTTPResponse;
-  LJSON: TJSONValue;
-  LError: string;
-begin
-  LParams := TStringList.Create;
-  try
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_TOKEN, AToken);
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_TOKEN_TYPE_HINT, ATokenTypeHint);
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_ID, FKeycloakConfig.ClientID);
-    if not FKeycloakConfig.ClientSecret.Trim.IsEmpty then
-      LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_SECRET, FKeycloakConfig.ClientSecret);
-    LResponse := SendFormRequest(FWellKnownEndPoints.RevocationEndpoint, LParams);
-  finally
-    LParams.Free;
-  end;
-
-  // RFC 7009 2.2: 200 also for a token already invalid or unknown
-  if LResponse.StatusCode = 200 then
-    Exit;
-  LError := '';
-  LJSON := TJSONObject.ParseJSONValue(LResponse.ContentAsString);
-  try
-    if LJSON is TJSONObject then
-      LError := TJSONObject(LJSON).GetValue<string>(IAM4D_OAUTH2_ERROR, '');
-  finally
-    LJSON.Free;
-  end;
-  if (LResponse.StatusCode = 400) and (LError = IAM4D_OAUTH2_ERROR_UNSUPPORTED_TOKEN_TYPE) then
-    Exit;
-  raise EIAM4DException.CreateFmt('Revocation of the %s failed: %d - %s', [ATokenTypeHint,
-    LResponse.StatusCode,
-    IfThen(LResponse.ContentAsString.Trim.IsEmpty, LResponse.StatusText, LResponse.ContentAsString)]);
-end;
-
 procedure TIAM4DKeycloakClient.RevokeTokens;
 var
+  LSetup: TSetup;
   LTokens: TIAM4DTokens;
+  LGeneration: Int64;
+  LHasTokens, LAccessTokenValid, LRefreshTokenValid, LKeepTokens: Boolean;
   LFirstError: TObject;
 
   procedure TryRevoke(const AToken, ATokenTypeHint: string);
@@ -1998,7 +2085,7 @@ var
     if AToken.Trim.IsEmpty then
       Exit;
     try
-      RevokeToken(AToken, ATokenTypeHint);
+      FHTTP.RevokeToken(LSetup, AToken, ATokenTypeHint);
     except
       // The first error is raised at the end; a later one is dropped
       if not Assigned(LFirstError) then
@@ -2010,13 +2097,21 @@ begin
   // Under the refresh lock, as Logout: no refresh stores tokens after the revocation
   FRefreshLock.Acquire;
   try
-    // Nothing can be revoked: the tokens stay, so Logout can still end the session
-    if FTokenStorage.HasTokens and FWellKnownEndPoints.RevocationEndpoint.Trim.IsEmpty then
-      raise EIAM4DException.Create('The discovery document has no revocation endpoint');
+    LSetup := GetSetup;
+    LGeneration := NO_TOKEN_GENERATION;
+    LKeepTokens := False;
     try
-      if FTokenStorage.HasTokens then
+      // Configuration, generation and tokens in one lock. Configured again since LSetup was read:
+      // the tokens of the new configuration are neither revoked at the endpoint of LSetup nor
+      // cleared (LGeneration stays NO_TOKEN_GENERATION). A storage that cannot be read: cleared
+      // all the same
+      LHasTokens := FSession.TryLoadTokensOf(LSetup, LTokens, LGeneration, LAccessTokenValid, LRefreshTokenValid, []);
+      // Nothing can be revoked: the tokens stay, so Logout can still end the session
+      LKeepTokens := LHasTokens and LSetup.Endpoints.RevocationEndpoint.Trim.IsEmpty;
+      if LKeepTokens then
+        TSetup.RaiseNoEndpoint(LSetup, 'revocation');
+      if LHasTokens then
       begin
-        LTokens := FTokenStorage.LoadTokens;
         LFirstError := nil;
         // The refresh token first: it ends the session that would issue new access tokens. The
         // access token is revoked also when that fails
@@ -2026,10 +2121,10 @@ begin
           raise LFirstError;
       end;
     finally
-      ClearTokens;
-      ResetScopes;
-      if Assigned(FCallbackHandler) and FCallbackHandler.IsListening then
-        FCallbackHandler.Stop;
+      // A login stored meanwhile is another session, not revoked: it stays. A login in progress is
+      // not a session: its callback server stays
+      if (not LKeepTokens) and (LGeneration <> NO_TOKEN_GENERATION) then
+        FSession.ClearTokensOf(LGeneration);
     end;
   finally
     FRefreshLock.Release;
@@ -2042,13 +2137,13 @@ end;
 
 function TIAM4DKeycloakClient.GetAccessToken: string;
 begin
-  Result := GetAccessTokenInternal;
+  Result := GetAccessTokenInternal(GetSetup);
 end;
 
 function TIAM4DKeycloakClient.AuthenticateClient: string;
 begin
-  AuthenticateClientInternal;
-  Result := FTokenStorage.LoadTokens.AccessToken;
+  // The token obtained, not the one stored now (another request may have stored after it)
+  Result := RequestClientCredentialsToken(GetSetup).AccessToken;
 end;
 
 function TIAM4DKeycloakClient.AuthenticatePassword(const AUserName, APassword: string): string;
@@ -2078,78 +2173,11 @@ begin
   LogoutInternal;
 end;
 
-function TIAM4DKeycloakClient.SendFormRequest(const AURL: string; const AParams: TStrings): IHTTPResponse;
-var
-  LContent: TBytesStream;
-  LEncoded: string;
-  LBytes: TBytes;
-begin
-  LContent := nil;
-  try
-    LEncoded := EncodeFormParams(AParams);
-    LBytes := TEncoding.UTF8.GetBytes(LEncoded);
-    SecureZeroString(LEncoded);
-    // The stream shares LBytes: wiping LBytes wipes the request body
-    LContent := TBytesStream.Create(LBytes);
-    Result := ExecuteCallHTTP<IHTTPResponse>(
-      function(AClient: THTTPClient): IHTTPResponse
-      begin
-        Result := TIAM4DHTTPClientFactory.Execute(AClient, sHTTPMethodPost, AURL,
-          LContent, [TNetHeader.Create(sContentType, IAM4D_CONTENT_TYPE_FORM_URLENCODED)]);
-      end);
-  finally
-    // The form may hold a password, a secret or a refresh token
-    SecureZero(LBytes);
-    LContent.Free;
-    SecureZeroStrings(AParams);
-  end;
-end;
-
-function TIAM4DKeycloakClient.SendTokenRequest(const AParams: TStrings): IHTTPResponse;
-begin
-  Result := SendFormRequest(FWellKnownEndPoints.TokenEndpoint, AParams);
-end;
-
-function TIAM4DKeycloakClient.IsInvalidGrant(const AResponse: IHTTPResponse; out ADescription: string): Boolean;
-var
-  LJSONObj: TJSONObject;
-  LError: string;
-begin
-  Result := False;
-  ADescription := '';
-  // Keycloak answers 400 (401 for an unauthorized client) with an OAuth2 error object
-  if (AResponse.StatusCode <> 400) and (AResponse.StatusCode <> 401) then
-    Exit;
-  if not TIAM4DJSONUtils.TryParseJSONObject(AResponse.ContentAsString, LJSONObj) then
-    Exit;
-  try
-    LError := LJSONObj.GetValue<string>(IAM4D_OAUTH2_ERROR, '');
-    ADescription := LJSONObj.GetValue<string>(IAM4D_OAUTH2_ERROR_DESCRIPTION, '');
-  finally
-    LJSONObj.Free;
-  end;
-  Result := SameText(LError, IAM4D_OAUTH2_ERROR_INVALID_GRANT);
-end;
-
-function TIAM4DKeycloakClient.PostToTokenEndpoint(
-  const
-  AParams:
-  TStrings): TJSONObject;
-var
-  LResponse: IHTTPResponse;
-begin
-  LResponse := SendTokenRequest(AParams);
-
-  EnsureResponseHTTP200OrFail(LResponse, 'Token endpoint');
-
-  Result := TIAM4DJSONUtils.SafeParseJSONObject(LResponse.ContentAsString, 'Token response');
-end;
-
 procedure TIAM4DKeycloakClient.RaisePasswordGrantError(const AResponse: IHTTPResponse);
 var
   LDescription: string;
 begin
-  if not IsInvalidGrant(AResponse, LDescription) then
+  if not TIAM4DKeycloakHTTP.IsInvalidGrant(AResponse, LDescription) then
     Exit;
 
   // Keycloak 26 answers a user locked by the brute force detection with "Invalid user
@@ -2165,36 +2193,37 @@ end;
 
 function TIAM4DKeycloakClient.RequestPasswordToken(const AUserName, APassword: string): TIAM4DTokens;
 var
+  LSetup: TSetup;
   LParams: TStringList;
   LResponse: IHTTPResponse;
   LJSONObj: TJSONObject;
+  LUser: IIAM4DUser;
+  LReplaced: string;
 begin
-  if FKeycloakConfig.GrantType <> gtPassword then
+  LSetup := GetSetup;
+  if LSetup.Config.GrantType <> gtPassword then
     raise EIAM4DException.Create('AuthenticatePassword is only for the Password grant type.');
   if AUserName.Trim.IsEmpty then
     raise EIAM4DInvalidCredentialsException.Create;
 
-  // id_token: needed by Logout; offline scopes are the caller's choice
-  if FScopes.IndexOf(IAM4D_OAUTH2_SCOPE_OPENID) = -1 then
-    FScopes.Add(IAM4D_OAUTH2_SCOPE_OPENID);
-
   LParams := TStringList.Create;
   try
     LParams.AddPair(IAM4D_OAUTH2_PARAM_GRANT_TYPE, IAM4D_OAUTH2_GRANT_TYPE_PASSWORD);
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_ID, FKeycloakConfig.ClientID);
-    if not FKeycloakConfig.ClientSecret.Trim.IsEmpty then
-      LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_SECRET, FKeycloakConfig.ClientSecret);
+    LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_ID, LSetup.Config.ClientID);
+    if not LSetup.Config.ClientSecret.Trim.IsEmpty then
+      LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_SECRET, LSetup.Config.ClientSecret);
     LParams.AddPair(IAM4D_OAUTH2_PARAM_USERNAME, AUserName);
     LParams.AddPair(IAM4D_OAUTH2_PARAM_PASSWORD, APassword);
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_SCOPE, string.Join(' ', FScopes.ToStringArray));
+    // With openid (ScopesOf): the id_token is needed by Logout
+    LParams.AddPair(IAM4D_OAUTH2_PARAM_SCOPE, string.Join(' ', LSetup.Scopes));
 
-    LResponse := SendTokenRequest(LParams);
+    LResponse := FHTTP.SendTokenRequest(LSetup, LParams);
   finally
     LParams.Free;
   end;
 
   RaisePasswordGrantError(LResponse);
-  EnsureResponseHTTP200OrFail(LResponse, 'Token endpoint');
+  TIAM4DKeycloakHTTP.EnsureResponseHTTP200OrFail(LResponse, 'Token endpoint');
 
   LJSONObj := TIAM4DJSONUtils.SafeParseJSONObject(LResponse.ContentAsString, 'Token response');
   try
@@ -2204,91 +2233,67 @@ begin
   end;
 
   // Before anything changes: a refused id_token keeps the previous session
-  ValidateDirectIDToken(Result.IDToken);
+  try
+    FIDToken.ValidateDirectIDToken(LSetup, Result.IDToken, Result.AccessToken);
+  except
+    EndUnstoredSession(LSetup, Result);
+    raise;
+  end;
+  // Before anything changes too: a user that cannot be loaded fails the login
+  LUser := LoadUserForLogin(LSetup, Result);
 
   // A new login replaces the tokens of the previous one: without its refresh token that
-  // session could not be ended any more, so it ends now
-  EndReplacedSession;
-  StoreTokens(Result);
+  // session could not be ended any more. Taken by the save, ended once the new tokens are stored
+  try
+    LReplaced := FSession.StoreTokens(LSetup, Result, LUser, True);
+  except
+    // Tokens not stored (e.g. a custom storage that fails): the session they opened is ended,
+    // the previous one stays
+    EndUnstoredSession(LSetup, Result);
+    raise;
+  end;
+  EndReplacedSession(LSetup, LReplaced);
 end;
 
-procedure TIAM4DKeycloakClient.EndReplacedSession;
-var
-  LTokens: TIAM4DTokens;
+procedure TIAM4DKeycloakClient.EndReplacedSession(const ASetup: TSetup; const ARefreshToken: string);
 begin
-  if not FTokenStorage.HasTokens or not FTokenStorage.IsRefreshTokenValid then
+  if ARefreshToken.IsEmpty then
     Exit;
-  LTokens := FTokenStorage.LoadTokens;
   try
-    LogoutWithRefreshToken(LTokens.RefreshToken);
+    FHTTP.LogoutWithRefreshToken(ASetup, ARefreshToken);
   except
     // The new login counts: the old session ends at its idle timeout
   end;
 end;
 
-procedure TIAM4DKeycloakClient.ResetScopes;
-begin
-  FScopes.Clear;
-  if Length(FKeycloakConfig.Scopes) > 0 then
-    AddScopesIfMissing(FKeycloakConfig.Scopes);
-end;
-
-procedure TIAM4DKeycloakClient.LogoutWithRefreshToken(const ARefreshToken: string);
-var
-  LParams: TStringList;
-  LResponse: IHTTPResponse;
-  LDescription: string;
-begin
-  // No session to end
-  if ARefreshToken.Trim.IsEmpty or FWellKnownEndPoints.EndSessionEndpoint.IsEmpty then
-    Exit;
-
-  LParams := TStringList.Create;
-  try
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_ID, FKeycloakConfig.ClientID);
-    if not FKeycloakConfig.ClientSecret.Trim.IsEmpty then
-      LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_SECRET, FKeycloakConfig.ClientSecret);
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_REFRESH_TOKEN, ARefreshToken);
-    LResponse := SendFormRequest(FWellKnownEndPoints.EndSessionEndpoint, LParams);
-  finally
-    LParams.Free;
-  end;
-
-  // Keycloak answers 204 No Content, also for a session already closed on the server
-  if LResponse.StatusCode in [200, 204] then
-    Exit;
-  // Refresh token refused (revoked, expired, unknown): no session left to end
-  if IsInvalidGrant(LResponse, LDescription) then
-    Exit;
-  raise EIAM4DException.CreateFmt('Logout failed: %d - %s', [
-    LResponse.StatusCode,
-    IfThen(LResponse.ContentAsString.Trim.IsEmpty, LResponse.StatusText, LResponse.ContentAsString)]);
-end;
-
-function TIAM4DKeycloakClient.RefreshTokensInternal(const ACurrent: TIAM4DTokens; AGeneration: Int64;
-  out AStored: Boolean): TIAM4DTokens;
+function TIAM4DKeycloakClient.RefreshTokensInternal(const ASetup: TSetup; const ACurrent: TIAM4DTokens;
+  AGeneration: Int64; out AStored: Boolean): TIAM4DTokens;
 var
   LParams: TStringList;
   LResponse: IHTTPResponse;
   LJSONObj: TJSONObject;
   LDescription: string;
+  LIDTokenError, LError: TObject;
+  LStore: TRefreshStore;
+  LClaims: TJSONObject;
 begin
+  AStored := False;
   LParams := TStringList.Create;
   try
     LParams.AddPair(IAM4D_OAUTH2_PARAM_GRANT_TYPE, IAM4D_OAUTH2_GRANT_TYPE_REFRESH_TOKEN);
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_ID, FKeycloakConfig.ClientID);
+    LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_ID, ASetup.Config.ClientID);
     LParams.AddPair(IAM4D_OAUTH2_PARAM_REFRESH_TOKEN, ACurrent.RefreshToken);
-    if not (FKeycloakConfig.ClientSecret.Trim.IsEmpty) then
-      LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_SECRET, FKeycloakConfig.ClientSecret);
-    LResponse := SendTokenRequest(LParams);
+    if not (ASetup.Config.ClientSecret.Trim.IsEmpty) then
+      LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_SECRET, ASetup.Config.ClientSecret);
+    LResponse := FHTTP.SendTokenRequest(ASetup, LParams);
   finally
     LParams.Free;
   end;
 
   // Refused by Keycloak ("Session not active", "Token is not active", ...): a new login is needed
-  if IsInvalidGrant(LResponse, LDescription) then
+  if TIAM4DKeycloakHTTP.IsInvalidGrant(LResponse, LDescription) then
     raise EIAM4DRefreshTokenExpiredException.Create.WithContext(IAM4D_OAUTH2_ERROR_DESCRIPTION, LDescription);
-  EnsureResponseHTTP200OrFail(LResponse, 'Token endpoint');
+  TIAM4DKeycloakHTTP.EnsureResponseHTTP200OrFail(LResponse, 'Token endpoint');
 
   LJSONObj := TIAM4DJSONUtils.SafeParseJSONObject(LResponse.ContentAsString, 'Token response');
   try
@@ -2299,47 +2304,113 @@ begin
 
   if Result.RefreshToken.Trim.IsEmpty then
   begin
+    // Not rotated: the refresh token keeps the expiry it came with (this response states none)
     Result.RefreshToken := ACurrent.RefreshToken;
     Result.RefreshExpiresIn := ACurrent.RefreshExpiresIn;
     Result.RefreshTokenExpiry := ACurrent.RefreshTokenExpiry;
   end;
 
+  // From here Keycloak has issued Result: with rotation its refresh token is the only one that
+  // still ends the session. Each way out stores Result or ends that session on the server, unless
+  // the session stored has its sid (EndUnstoredSession). Its sid is the one of ACurrent: the
+  // refreshed id_token may be missing or refused
   try
-    ValidateRefreshedIDToken(Result.IDToken, ACurrent.IDToken);
+    TIAM4DKeycloakIDTokenVerifier.CheckRefreshedIdentity(Result.IDToken, ACurrent.IDToken, ASetup.Config.ClientID);
   except
-    // Tokens already issued: the access and refresh tokens come from the token endpoint over the
-    // validated connection, the unverified id_token is dropped
-    on EIAM4DJWKSUnavailableException do
-      Result.IDToken := '';
+    // Another identity: the session can no longer be trusted
+    on E: Exception do
+    begin
+      DropRefreshedSession(ASetup, AGeneration, Result.RefreshToken, ACurrent, E);
+      raise;
+    end;
   end;
-  if Result.IDToken.Trim.IsEmpty then
-    Result.IDToken := ACurrent.IDToken;
-  // RFC 6749 5.1: scope omitted when unchanged
-  if Result.Scope.Trim.IsEmpty then
-    Result.Scope := ACurrent.Scope;
-  // A login or a new configuration during the request wins: these tokens belong to the old session
-  AStored := TryStoreTokens(Result, AGeneration);
+
+  LIDTokenError := nil;
+  try
+    if not Result.IDToken.Trim.IsEmpty then
+    begin
+      LClaims := nil;
+      try
+        LClaims := FIDToken.VerifyIDTokenClaims(ASetup, Result.IDToken);
+      except
+        // Same identity, refused for its signature or its times (keys in cache, clock), or keys
+        // not reachable: the access and refresh tokens come from the token endpoint over the
+        // validated connection and are stored with the id_token of ACurrent. The error is raised
+        // after the save; keys not reachable are not an error of this call
+        on EIAM4DJWKSUnavailableException do
+          Result.IDToken := '';
+        on Exception do
+        begin
+          Result.IDToken := '';
+          LIDTokenError := AcquireExceptionObject;
+        end;
+      end;
+      if Assigned(LClaims) then
+        try
+          // Verified: at_hash binds it to the access token of this response. One that does not
+          // (another hash, not a string, an alg without hash) is not explained by the clock or the
+          // keys: the response cannot be trusted, as with another identity
+          try
+            TIAM4DKeycloakIDTokenVerifier.CheckAccessTokenHash(Result.IDToken, LClaims, Result.AccessToken);
+          except
+            on E: Exception do
+            begin
+              DropRefreshedSession(ASetup, AGeneration, Result.RefreshToken, ACurrent, E);
+              raise;
+            end;
+          end;
+        finally
+          LClaims.Free;
+        end;
+    end;
+    if Result.IDToken.Trim.IsEmpty then
+      Result.IDToken := ACurrent.IDToken;
+    // RFC 6749 5.1: scope omitted when unchanged
+    if Result.Scope.Trim.IsEmpty then
+      Result.Scope := ACurrent.Scope;
+
+    try
+      LStore := FSession.StoreRefreshedTokens(ASetup, Result, AGeneration);
+    except
+      // Refused by the storage: the session is gone here (StoreRefreshedTokens), ended on the server
+      EndUnstoredSession(ASetup, Result.RefreshToken, ACurrent);
+      raise;
+    end;
+    // Not stored: tokens of the configuration of before, or another write came first (a login,
+    // whose tokens win, or the session ended in the client). Nobody will store them
+    AStored := LStore = rsStored;
+    if not AStored then
+      EndUnstoredSession(ASetup, Result.RefreshToken, ACurrent);
+    if AStored and Assigned(LIDTokenError) then
+    begin
+      LError := LIDTokenError;
+      LIDTokenError := nil;
+      raise LError;
+    end;
+  finally
+    LIDTokenError.Free;
+  end;
 end;
 
-function TIAM4DKeycloakClient.RequestClientCredentialsToken: TIAM4DTokens;
+function TIAM4DKeycloakClient.RequestClientCredentialsToken(const ASetup: TSetup): TIAM4DTokens;
 var
   LParams: TStringList;
   LJSONObj: TJSONObject;
 begin
-  if FKeycloakConfig.GrantType <> gtClientCredentials then
+  if ASetup.Config.GrantType <> gtClientCredentials then
     raise EIAM4DException.Create('This method is only for the Client Credentials grant type.');
-  if FKeycloakConfig.ClientSecret.Trim.IsEmpty then
+  if ASetup.Config.ClientSecret.Trim.IsEmpty then
     raise EIAM4DException.Create('Client Secret is required for Client Credentials grant type.');
 
   LParams := TStringList.Create;
   try
     LParams.AddPair(IAM4D_OAUTH2_PARAM_GRANT_TYPE, IAM4D_OAUTH2_GRANT_TYPE_CLIENT_CREDENTIALS);
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_ID, FKeycloakConfig.ClientID);
-    LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_SECRET, FKeycloakConfig.ClientSecret);
-    if not FScopes.Text.Trim.IsEmpty then
-      LParams.AddPair(IAM4D_OAUTH2_PARAM_SCOPE, string.Join(' ', FScopes.ToStringArray));
+    LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_ID, ASetup.Config.ClientID);
+    LParams.AddPair(IAM4D_OAUTH2_PARAM_CLIENT_SECRET, ASetup.Config.ClientSecret);
+    if not string.Join(' ', ASetup.Scopes).Trim.IsEmpty then
+      LParams.AddPair(IAM4D_OAUTH2_PARAM_SCOPE, string.Join(' ', ASetup.Scopes));
 
-    LJSONObj := PostToTokenEndpoint(LParams);
+    LJSONObj := FHTTP.PostToTokenEndpoint(ASetup, LParams);
     try
       Result := TIAM4DTokens.FromJSONObject(LJSONObj);
     finally
@@ -2350,196 +2421,8 @@ begin
   end;
 
   // Keycloak issues no id_token for this grant unless asked for (scope openid): one is validated too
-  ValidateDirectIDToken(Result.IDToken);
-  StoreTokens(Result);
-end;
-
-const
-  CLAIM_SUB = 'sub';
-  CLAIM_AUD = 'aud';
-  CLAIM_AZP = 'azp';
-
-function IDTokenFailure(const AReason: string;
-  AErrorCode: TIAM4DErrorCode = ecTokenInvalid): EIAM4DSecurityValidationException;
-begin
-  // The reason only: never the token
-  Result := EIAM4DSecurityValidationException.Create('ID Token validation failed: ' + AReason, AErrorCode);
-end;
-
-/// <summary>Audiences of a claim set, sorted (aud is a string or an array of strings)</summary>
-function IDTokenAudiences(const AClaims: TJSONObject): TArray<string>;
-var
-  LValue, LItem: TJSONValue;
-begin
-  Result := nil;
-  LValue := AClaims.Values[CLAIM_AUD];
-  if LValue is TJSONString then
-    Result := [TJSONString(LValue).Value]
-  else if LValue is TJSONArray then
-    for LItem in TJSONArray(LValue) do
-      if LItem is TJSONString then
-        Result := Result + [TJSONString(LItem).Value];
-  TArray.Sort<string>(Result);
-end;
-
-/// <summary>Claims of an id_token already validated, without checking it again</summary>
-function IDTokenClaims(const AIDToken: string): TJSONObject;
-var
-  LParts: TArray<string>;
-begin
-  LParts := AIDToken.Split(['.']);
-  if Length(LParts) <> 3 then
-    raise IDTokenFailure('the ID Token of the session has an invalid format.');
-  Result := TIAM4DJSONUtils.SafeParseJSONObject(
-    TEncoding.UTF8.GetString(TNetEncoding.Base64URL.DecodeStringToBytes(LParts[1])), 'ID Token payload');
-end;
-
-function TIAM4DKeycloakClient.VerifyIDToken(const AIDToken: string): TJSONObject;
-var
-  LAzp: TJSONValue;
-  LValid: Boolean;
-begin
-  if not Assigned(FIDTokenValidator) then
-    raise EIAM4DException.Create('Client not configured: the ID Token cannot be validated.');
-
-  Result := nil;
-  try
-    LValid := FIDTokenValidator.ValidateToken(AIDToken, Result);
-  except
-    // Keys not reachable: a problem of the identity provider, not of the token
-    on E: EIAM4DJWKSUnavailableException do
-    begin
-      FreeAndNil(Result);
-      raise;
-    end;
-    on E: EIAM4DSecurityValidationException do
-    begin
-      FreeAndNil(Result);
-      // The code of the validator (ecJWTExpired, ecJWTAudienceMismatch...), ecTokenInvalid otherwise
-      if E.ErrorCode = ecUnknown then
-        raise IDTokenFailure(E.Message)
-      else
-        raise IDTokenFailure(E.Message, E.ErrorCode);
-    end;
-  end;
-  if not LValid then
-  begin
-    FreeAndNil(Result);
-    raise IDTokenFailure('claims not valid.');
-  end;
-
-  // OpenID Connect Core 3.1.3.7, points 4-5: the validator requires azp with several audiences;
-  // when present, it must be this client
-  LAzp := Result.Values[CLAIM_AZP];
-  if Assigned(LAzp) and not ((LAzp is TJSONString) and
-    SecureStringEquals(TJSONString(LAzp).Value, FKeycloakConfig.ClientID)) then
-  begin
-    FreeAndNil(Result);
-    raise IDTokenFailure(Format('authorized party (azp) is not the client "%s".', [FKeycloakConfig.ClientID]));
-  end;
-end;
-
-procedure TIAM4DKeycloakClient.ValidateDirectIDToken(const AIDToken: string);
-begin
-  if AIDToken.Trim.IsEmpty then
-    Exit;
-  VerifyIDToken(AIDToken).Free;
-end;
-
-procedure TIAM4DKeycloakClient.ValidateRefreshedIDToken(const AIDToken, APreviousIDToken: string);
-var
-  LClaims, LPrevious: TJSONObject;
-  LNonce, LPreviousNonce: TJSONValue;
-begin
-  // OpenID Connect Core 12.2: the refresh response might not contain an id_token
-  if AIDToken.Trim.IsEmpty then
-    Exit;
-
-  LClaims := VerifyIDToken(AIDToken);
-  try
-    // No id_token at the login: nothing to compare with
-    if APreviousIDToken.Trim.IsEmpty then
-      Exit;
-
-    // iss: both validated against the issuer of the discovery document
-    LPrevious := IDTokenClaims(APreviousIDToken);
-    try
-      if LClaims.GetValue<string>(CLAIM_SUB, '') <> LPrevious.GetValue<string>(CLAIM_SUB, '') then
-        raise IDTokenFailure('the subject (sub) of the refreshed ID Token is not the one of the login.');
-
-      if string.Join(#0, IDTokenAudiences(LClaims)) <> string.Join(#0, IDTokenAudiences(LPrevious)) then
-        raise IDTokenFailure('the audience (aud) of the refreshed ID Token is not the one of the login.');
-
-      // A nonce, if present, is the one of the login
-      LNonce := LClaims.Values[IAM4D_OAUTH2_PARAM_NONCE];
-      if Assigned(LNonce) then
-      begin
-        LPreviousNonce := LPrevious.Values[IAM4D_OAUTH2_PARAM_NONCE];
-        if not (Assigned(LPreviousNonce) and (LNonce is TJSONString) and (LPreviousNonce is TJSONString) and
-          SecureStringEquals(TJSONString(LNonce).Value, TJSONString(LPreviousNonce).Value)) then
-          raise IDTokenFailure('the nonce of the refreshed ID Token is not the one of the login.');
-      end;
-    finally
-      LPrevious.Free;
-    end;
-  finally
-    LClaims.Free;
-  end;
-end;
-
-procedure TIAM4DKeycloakClient.ValidateIDToken(const AIDToken: string; const AContext: TIAM4DOAuthContext);
-const
-  CLAIM_AUTH_TIME = 'auth_time';
-var
-  LJSONValue: TJSONObject;
-  LNonceValue: string;
-  LAuthTime, LOldest: Int64;
-  LError: EIAM4DSecurityValidationException;
-begin
-  if AIDToken.Trim.IsEmpty then
-    raise EIAM4DSecurityValidationException.Create('ID Token is empty, cannot validate nonce.', ecTokenInvalid);
-
-  // Signature, iss, aud, azp, exp and iat first: the claims below are trusted only afterwards
-  LJSONValue := VerifyIDToken(AIDToken);
-  try
-    LNonceValue := (LJSONValue as TJSONObject).GetValue<string>(IAM4D_OAUTH2_PARAM_NONCE, '');
-    if LNonceValue.Trim.IsEmpty then
-      raise EIAM4DSecurityValidationException.Create('Missing nonce in ID Token payload.', ecNonceValidationFailed);
-
-    // Use constant-time comparison for consistency with other security checks
-    if not SecureStringEquals(LNonceValue, AContext.Nonce) then
-      raise EIAM4DSecurityValidationException.Create(
-        'Nonce mismatch in ID Token. Possible replay attack or session mix-up.', ecNonceValidationFailed);
-
-    // max_age travels through the browser: removed from the URL, Keycloak would reuse an older
-    // SSO session without asking for the credentials. Only auth_time proves the authentication
-    // happened within max_age of the request (counted from the start of the flow, so a slow
-    // login or a required action after it is not refused)
-    if AContext.MaxAge <> IAM4D_MAX_AGE_NONE then
-    begin
-      if not TryGetNumericDateClaim(LJSONValue as TJSONObject, CLAIM_AUTH_TIME, LAuthTime) then
-        LAuthTime := 0;
-      LOldest := AContext.AuthRequestTime - AContext.MaxAge - IAM4D_AUTH_TIME_CLOCK_SKEW_SECONDS;
-      LError := nil;
-      if LAuthTime <= 0 then
-        LError := EIAM4DSecurityValidationException.Create(
-          'Missing auth_time in ID Token: max_age was requested, the time of the authentication cannot be verified.',
-          ecTokenInvalid)
-      else if LAuthTime < LOldest then
-        LError := EIAM4DSecurityValidationException.Create(Format(
-          'Authentication too old: auth_time %d is more than max_age (%d s) before the login request.',
-          [LAuthTime, AContext.MaxAge]), ecTokenInvalid);
-      if Assigned(LError) then
-      begin
-        LError.Context.AddOrSetValue('max_age', IntToStr(AContext.MaxAge));
-        if LAuthTime > 0 then
-          LError.Context.AddOrSetValue(CLAIM_AUTH_TIME, IntToStr(LAuthTime));
-        raise LError;
-      end;
-    end;
-  finally
-    LJSONValue.Free;
-  end;
+  FIDToken.ValidateDirectIDToken(ASetup, Result.IDToken, Result.AccessToken);
+  FSession.StoreTokens(ASetup, Result);
 end;
 
 function TIAM4DKeycloakClient.GetSSLValidator: IIAM4DSSLCertificateValidator;
@@ -2549,30 +2432,65 @@ end;
 
 procedure TIAM4DKeycloakClient.AddPinnedPublicKeys(const APublicKeyHashes: TArray<string>);
 begin
-  FSSLValidator.AddPinnedPublicKeys(APublicKeyHashes);
-  FHasPinnedKeys := FSSLValidator.HasPinnedPublicKeys;
-  PinnedPublicKeysChanged;
+  // After a Configure in progress: its id_token validator is the one created again
+  FConfigLock.Acquire;
+  try
+    FSSLValidator.AddPinnedPublicKeys(APublicKeyHashes);
+    PinnedPublicKeysChanged;
+  finally
+    FConfigLock.Release;
+  end;
 end;
 
 procedure TIAM4DKeycloakClient.ClearPinnedPublicKeys;
 begin
-  FSSLValidator.ClearPinnedPublicKeys;
-  FHasPinnedKeys := False;
-  PinnedPublicKeysChanged;
+  FConfigLock.Acquire;
+  try
+    FSSLValidator.ClearPinnedPublicKeys;
+    PinnedPublicKeysChanged;
+  finally
+    FConfigLock.Release;
+  end;
 end;
 
 procedure TIAM4DKeycloakClient.PinnedPublicKeysChanged;
+var
+  LSetup: TSetup;
+  LGeneration: Int64;
 begin
-  // A strict client calls the validator only with pins: the HTTP clients are created again
-  DiscardHTTPClients;
-  if Assigned(FIDTokenValidator) then
-    CreateIDTokenValidator;
+  // Under FConfigLock: the current setup does not change meanwhile
+  LSetup := GetSetup;
+  // The pins changed: the pooled clients and those of CreateHTTPClientOf belong to the previous
+  // generation (one bump: the discard records the pins of now)
+  FHTTP.DiscardHTTPClients(LSetup.Config, LSetup.Generation);
+  // Assigned needs a variable: the result of a function is compared with nil
+  if FIDToken.GetIDTokenValidator(LGeneration) <> nil then
+    try
+      FIDToken.CreateIDTokenValidator(LSetup, FSSLValidator, OwnRequestsOnly);
+    except
+      // The previous validator would fetch keys without the new pins (shared provider): none, the
+      // id_tokens are refused until the next configuration
+      FIDToken.SetIDTokenValidator(nil, LSetup.Generation);
+      raise;
+    end;
 end;
 
 procedure TIAM4DKeycloakClient.CancelAuthorizationFlow;
 begin
-  if Assigned(FCallbackHandler) and FCallbackHandler.IsListening then
-    FCallbackHandler.Stop;
+  // No flow starts meanwhile: the context cleared is the one of the flow cancelled
+  FAuthStartLock.Acquire;
+  try
+    CancelAuthorizationFlowLocked;
+  finally
+    FAuthStartLock.Release;
+  end;
+end;
+
+procedure TIAM4DKeycloakClient.CancelAuthorizationFlowLocked;
+var
+  LHandler: IIAM4DCallbackHandler;
+begin
+  StopCallbackServer(GetSetup.CallbackHandler);
 
   // Cancelled, not faulted: the promise runs OnFinally but not OnError
   FAuthCompletionLock.Acquire;
@@ -2580,9 +2498,13 @@ begin
     if Assigned(FAuthCompletionSource) then
       FAuthCompletionSource.TrySetCancelled;
     FAuthCompletionSource := nil;
+    // The server of the flow, when it started with a previous configuration
+    LHandler := FAuthSetup.CallbackHandler;
+    FAuthSetup := Default(TSetup);
   finally
     FAuthCompletionLock.Release;
   end;
+  StopCallbackServer(LHandler);
 
   ClearAuthorizationContext;
 end;

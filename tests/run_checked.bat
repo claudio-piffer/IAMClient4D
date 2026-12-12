@@ -14,4 +14,10 @@ if not errorlevel 1 (
   if "%TEST_RC%"=="0" set "TEST_RC=1"
 )
 del "%LEAK_LOG%" >nul 2>nul
+rem A test that crashed or was ended from outside has a negative exit code, which the
+rem "if errorlevel 1" of the callers takes for a success
+if %TEST_RC% LSS 0 (
+  echo ABNORMAL END, exit code %TEST_RC%: %~nx1
+  set "TEST_RC=1"
+)
 exit /b %TEST_RC%

@@ -5,6 +5,7 @@ interface
 uses
   MVCFramework,
   MVCFramework.Commons,
+  IAMClient4D.User,
   IAMClient4D.DMVC.Attributes;
 
 type
@@ -54,6 +55,15 @@ type
     [MVCHTTPMethod([httpGET])]
     function GetAllRoles: IMVCResponse;
 
+    // Empty role lists: deny by default
+    [MVCPath('/anyroleempty')]
+    [MVCHTTPMethod([httpGET])]
+    function GetAnyRoleEmpty: IMVCResponse;
+
+    [MVCPath('/allrolesempty')]
+    [MVCHTTPMethod([httpGET])]
+    function GetAllRolesEmpty: IMVCResponse;
+
     [MVCPath('/otherclientrole')]
     [MVCHTTPMethod([httpGET])]
     function GetOtherClientRole: IMVCResponse;
@@ -68,7 +78,36 @@ type
     [MVCHTTPMethod([httpGET])]
     [MVCProduces(TMVCMediaType.TEXT_PLAIN)]
     function GetPlain: string;
+
+    // Context.IAMUser of the main authenticator (token only)
+    [MVCPath('/me')]
+    [MVCHTTPMethod([httpGET])]
+    function GetMe: IMVCResponse;
+
+    // Overloads share the action name: the one without [IAM4DPublic] keeps both protected
+    [MVCPath('/overload')]
+    [MVCHTTPMethod([httpGET])]
+    [IAM4DPublic]
+    function GetOverload: IMVCResponse; overload;
+
+    [MVCPath('/overload/($id)')]
+    [MVCHTTPMethod([httpGET])]
+    function GetOverload(const id: string): IMVCResponse; overload;
+
+    // Every overload public: public
+    [MVCPath('/overloadpublic')]
+    [MVCHTTPMethod([httpGET])]
+    [IAM4DPublic]
+    function GetOverloadPublic: IMVCResponse; overload;
+
+    [MVCPath('/overloadpublic/($id)')]
+    [MVCHTTPMethod([httpGET])]
+    [IAM4DPublic]
+    function GetOverloadPublic(const id: string): IMVCResponse; overload;
   end;
+
+/// <summary>The user as one line: 'user=none' or the fields the checks look at</summary>
+function IAMUserReport(const AUser: IIAM4DUser): string;
 
 /// <summary>
 /// Controller declared in the implementation section: TRttiContext.FindType does not find it, its
@@ -171,6 +210,18 @@ begin
   Result := Status(200, 'allroles ok');
 end;
 
+function TRuntimeTestController.GetAnyRoleEmpty: IMVCResponse;
+begin
+  Context.RequireAnyRole([]);
+  Result := Status(200, 'anyroleempty ok');
+end;
+
+function TRuntimeTestController.GetAllRolesEmpty: IMVCResponse;
+begin
+  Context.RequireAllRoles([]);
+  Result := Status(200, 'allrolesempty ok');
+end;
+
 function TRuntimeTestController.GetOtherClientRole: IMVCResponse;
 begin
   Context.RequireAnyRole(['other-admin']);
@@ -181,6 +232,47 @@ function TRuntimeTestController.GetDbRole: IMVCResponse;
 begin
   Context.RequireAnyRole(['db-auditor']);
   Result := Status(200, 'dbrole ok');
+end;
+
+function IAMUserReport(const AUser: IIAM4DUser): string;
+var
+  LName: string;
+begin
+  if not Assigned(AUser) then
+    Exit('user=none ');
+  Result := 'sub=' + AUser.Sub + ' iss=' + AUser.Issuer + ' source=' + IntToStr(Ord(AUser.Source)) +
+    ' username=' + AUser.Username.ValueOrDefault('-') + ' given=' + AUser.GivenName.ValueOrDefault('-') +
+    ' family=' + AUser.FamilyName.ValueOrDefault('-') + ' email=' + AUser.Email.ValueOrDefault('-') +
+    ' locale=' + AUser.Locale.ValueOrDefault('-') + ' authTime=' + IntToStr(AUser.AuthTime.ValueOrDefault(0)) +
+    ' roles=' + string.Join(',', AUser.Roles) + ' attrs=';
+  for LName in AUser.AttributeNames do
+    Result := Result + LName + ':' + AUser.Attributes[LName] + ';';
+  Result := Result + ' ';
+end;
+
+function TRuntimeTestController.GetMe: IMVCResponse;
+begin
+  Result := Status(200, 'me ' + IAMUserReport(Context.IAMUser) + 'logged=' + Context.LoggedUser.UserName + ' ');
+end;
+
+function TRuntimeTestController.GetOverload: IMVCResponse;
+begin
+  Result := Status(200, 'overload ok');
+end;
+
+function TRuntimeTestController.GetOverload(const id: string): IMVCResponse;
+begin
+  Result := Status(200, 'overload ' + id);
+end;
+
+function TRuntimeTestController.GetOverloadPublic: IMVCResponse;
+begin
+  Result := Status(200, 'overloadpublic ok');
+end;
+
+function TRuntimeTestController.GetOverloadPublic(const id: string): IMVCResponse;
+begin
+  Result := Status(200, 'overloadpublic ' + id);
 end;
 
 function TRuntimeTestController.GetPlain: string;

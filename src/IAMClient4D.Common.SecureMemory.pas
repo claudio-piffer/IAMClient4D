@@ -1,3 +1,26 @@
+{
+  ---------------------------------------------------------------------------
+  Unit Name  : IAMClient4D.Common.SecureMemory.pas
+  Project    : IAMClient4D
+  Author     : Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
+  License    : Apache License, Version 2.0, January 2004
+  Source URL : https://github.com/claudio-piffer/IAMClient4D
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+  ---------------------------------------------------------------------------
+}
+
 unit IAMClient4D.Common.SecureMemory;
 
 interface
@@ -69,7 +92,9 @@ procedure SecureZero(var A: TBytes);
 /// <remarks>
 /// SECURITY: Overwrites string memory with zeros before clearing.
 /// Use for: Passwords, tokens, sensitive text data.
-/// Thread-safe: Yes (operates on caller's variable).
+/// Thread-safe: Yes. The wipes of all threads are serialized: of the copies of one string wiped
+/// on several threads, the last one wipes it in place. A copy released another way (assignment,
+/// end of scope) while another is wiped may still leave the original unwiped.
 ///
 /// WARNING (DELPHI LANGUAGE LIMITATION): Delphi strings are immutable and reference-counted.
 /// This function calls UniqueString() before wiping, which creates a COPY of the string
@@ -95,6 +120,15 @@ procedure SecureZeroString(var S: string);
 procedure SecureZeroStrings(const AStrings: TStrings);
 
 implementation
+
+uses
+  System.SyncObjs;
+
+var
+  // Spin lock of SecureZeroString: UniqueString reads the reference count, and two copies of one
+  // string wiped at once would each be copied, the original released unwiped. No object: usable
+  // during and after the finalization of the unit
+  GWipeLock: Integer = 0;
 
 {$O-} // Disable optimization for security-critical functions
 
@@ -202,16 +236,22 @@ begin
   LLen := Length(S);
   if LLen > 0 then
   begin
-    UniqueString(S);
-    LPtr := PChar(S);
+    while TInterlocked.CompareExchange(GWipeLock, 1, 0) <> 0 do
+      TThread.Yield;
+    try
+      UniqueString(S);
+      LPtr := PChar(S);
 
-    for LIndex := 0 to LLen - 1 do
-    begin
-      LPtr^ := #0;
-      Inc(LPtr);
+      for LIndex := 0 to LLen - 1 do
+      begin
+        LPtr^ := #0;
+        Inc(LPtr);
+      end;
+
+      S := '';
+    finally
+      TInterlocked.Exchange(GWipeLock, 0);
     end;
-
-    S := '';
   end;
 end;
 

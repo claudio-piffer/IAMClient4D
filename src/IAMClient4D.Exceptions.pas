@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Exceptions.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -59,6 +59,8 @@ type
     ecRefreshTokenExpired = 1002,
     /// <summary>Token is malformed or invalid</summary>
     ecTokenInvalid = 1003,
+    /// <summary>The session of the user is over on the server (UserInfo answered 401)</summary>
+    ecSessionEnded = 1004,
     /// <summary>Invalid username or password</summary>
     ecInvalidCredentials = 1010,
     /// <summary>Right credentials, but a required action is pending (e.g. UPDATE_PASSWORD)</summary>
@@ -90,6 +92,8 @@ type
     ecConnectionRefused = 2003,
     /// <summary>SSL/TLS certificate validation failed</summary>
     ecSSLCertificateError = 2010,
+    /// <summary>Response body over the size limit of the request</summary>
+    ecResponseTooLarge = 2020,
     /// <summary>HTTP 4xx client error</summary>
     ecHTTPClientError = 2100,
     /// <summary>HTTP 5xx server error (Keycloak unavailable)</summary>
@@ -151,7 +155,9 @@ type
     /// <summary>JWKS key not found for kid</summary>
     ecJWKSKeyNotFound = 6010,
     /// <summary>Nonce of the ID token missing or not the one of the login</summary>
-    ecNonceValidationFailed = 6020);
+    ecNonceValidationFailed = 6020,
+    /// <summary>at_hash of the ID token not the hash of the access token of the same response</summary>
+    ecAccessTokenHashMismatch = 6021);
 
   /// <summary>
   /// Base exception class for IAMClient4D with enhanced error context.
@@ -247,7 +253,7 @@ type
   EIAM4DAccessTokenExpiredException = class(EIAM4DException)
   public
     constructor Create;
-  end deprecated 'Not raised: GetAccessToken refreshes the token; a refused refresh raises EIAM4DRefreshTokenExpiredException';
+  end deprecated 'Not raised: GetAccessToken refreshes the token; a refused refresh raises EIAM4DRefreshTokenExpiredException; removed in 4.0.0';
 
   /// <summary>
   /// Raised when refresh token has expired.
@@ -262,12 +268,27 @@ type
   end;
 
   /// <summary>
+  /// Raised when the UserInfo endpoint refuses the access token (401): the session of the user is
+  /// over on the server (logout elsewhere, session expired or revoked).
+  /// </summary>
+  /// <remarks>
+  /// Non-recoverable: a new login is needed. A descendant of EIAM4DRefreshTokenExpiredException, so
+  /// a handler of that exception in a client application covers it too. On the server side
+  /// (TIAM4DUserInfoClient, DMVC) no refresh token is involved: the ancestor is there only for those
+  /// handlers, catch this class. ErrorCode ecSessionEnded.
+  /// </remarks>
+  EIAM4DSessionEndedException = class(EIAM4DRefreshTokenExpiredException)
+  public
+    constructor Create;
+  end;
+
+  /// <summary>
   /// Raised when token is malformed or invalid.
   /// </summary>
   EIAM4DTokenInvalidException = class(EIAM4DException)
   public
     constructor Create(const AReason: string);
-  end deprecated 'Not raised: an invalid token raises EIAM4DSecurityValidationException';
+  end deprecated 'Not raised: an invalid token raises EIAM4DSecurityValidationException; removed in 4.0.0';
 
   /// <summary>
   /// Raised when username/password credentials are invalid.
@@ -309,7 +330,7 @@ type
   EIAM4DInvalidAuthCodeException = class(EIAM4DException)
   public
     constructor Create(const AReason: string);
-  end deprecated 'Not raised: a refused code exchange raises EIAM4DException';
+  end deprecated 'Not raised: a refused code exchange raises EIAM4DException; removed in 4.0.0';
 
   /// <summary>
   /// Raised when PKCE code verifier validation fails.
@@ -317,7 +338,7 @@ type
   EIAM4DPKCEValidationException = class(EIAM4DException)
   public
     constructor Create;
-  end deprecated 'Not raised: the identity provider checks PKCE and refuses the code exchange (EIAM4DException)';
+  end deprecated 'Not raised: the identity provider checks PKCE and refuses the code exchange (EIAM4DException); removed in 4.0.0';
 
   /// <summary>
   /// Raised when OAuth2 state parameter doesn't match (CSRF attack).
@@ -351,7 +372,7 @@ type
   EIAM4DAuthorizationCancelledException = class(EIAM4DException)
   public
     constructor Create;
-  end deprecated 'Not raised: a cancelled login ends as Cancelled (OnFinally, no OnError)';
+  end deprecated 'Not raised: a cancelled login ends as Cancelled (OnFinally, no OnError); removed in 4.0.0';
 
   /// <summary>
   /// Raised when authorization flow times out waiting for callback.
@@ -359,7 +380,7 @@ type
   EIAM4DAuthorizationTimeoutException = class(EIAM4DException)
   public
     constructor Create(ATimeoutSeconds: Integer);
-  end deprecated 'Not raised: the authorization flow waits until it completes or is cancelled';
+  end deprecated 'Not raised: the authorization flow waits until it completes or is cancelled; removed in 4.0.0';
 
   // EIAM4DInsufficientPermissionsException (HTTP 403): declared after EIAM4DHTTPClientErrorException
 
@@ -407,6 +428,26 @@ type
   public
     constructor Create(const ACertificateIssue: string);
     property CertificateIssue: string read FCertificateIssue;
+  end;
+
+  /// <summary>
+  /// Raised when a response body is larger than the limit of its request, whatever its status
+  /// (TIAM4DHTTPClientFactory.Execute with AMaxResponseBytes): the download is stopped.
+  /// </summary>
+  /// <remarks>
+  /// Not retried by TIAM4DHTTPClientFactory.GetWithRetry: the same request gets the same body.
+  /// </remarks>
+  EIAM4DResponseTooLargeException = class(EIAM4DException)
+  private
+    FEndpoint: string;
+    FMaxBytes: Int64;
+  protected
+    constructor CreateCopy(ASource: EIAM4DException); override;
+  public
+    constructor Create(const AEndpoint: string; AMaxBytes: Int64);
+    /// <summary>URL of the request, without query and fragment</summary>
+    property Endpoint: string read FEndpoint;
+    property MaxBytes: Int64 read FMaxBytes;
   end;
 
   /// <summary>
@@ -582,7 +623,7 @@ type
   EIAM4DEndpointsNotConfiguredException = class(EIAM4DException)
   public
     constructor Create;
-  end deprecated 'Not raised: an unconfigured client raises EIAM4DInvalidConfigurationException or EIAM4DException';
+  end deprecated 'Not raised: an unconfigured client raises EIAM4DInvalidConfigurationException or EIAM4DException; removed in 4.0.0';
 
   /// <summary>
   /// Raised when the discovery document of the realm cannot be read: HTTP error or redirect,
@@ -644,7 +685,7 @@ type
     constructor Create(const AActionName: string; const AUserID: string = '');
     property ActionName: string read FActionName;
     property UserID: string read FUserID;
-  end deprecated 'Not raised: unknown required actions go to TIAM4DUser.OtherRequiredActions';
+  end deprecated 'Not raised: unknown required actions go to TIAM4DUser.OtherRequiredActions; removed in 4.0.0';
 
   /// <summary>
   /// Raised by TIAM4DJWKSProvider (and so by TIAM4DJWTValidator) when the JWKS of the issuer has no
@@ -788,6 +829,15 @@ end;
 constructor EIAM4DRefreshTokenExpiredException.Create;
 begin
   inherited Create('Refresh token has expired - re-authentication required', ecRefreshTokenExpired);
+end;
+
+{ EIAM4DSessionEndedException }
+
+constructor EIAM4DSessionEndedException.Create;
+begin
+  inherited Create;
+  Message := 'The session of the user has ended - re-authentication required';
+  FErrorCode := ecSessionEnded;
 end;
 
 { EIAM4DTokenInvalidException }
@@ -960,6 +1010,35 @@ begin
   inherited;
   if ASource is EIAM4DSSLCertificateException then
     FCertificateIssue := EIAM4DSSLCertificateException(ASource).FCertificateIssue;
+end;
+
+{ EIAM4DResponseTooLargeException }
+
+constructor EIAM4DResponseTooLargeException.Create(const AEndpoint: string; AMaxBytes: Int64);
+var
+  LEndpoint: string;
+  LQuery: Integer;
+begin
+  // Without query and fragment, as EIAM4DNetworkTimeoutException
+  LEndpoint := AEndpoint;
+  LQuery := LEndpoint.IndexOfAny(['?', '#']);
+  if LQuery >= 0 then
+    LEndpoint := LEndpoint.Substring(0, LQuery);
+  inherited CreateFmt('Response of %s larger than %d bytes refused', [LEndpoint, AMaxBytes], ecResponseTooLarge);
+  FEndpoint := LEndpoint;
+  FMaxBytes := AMaxBytes;
+  WithContext('endpoint', LEndpoint);
+  WithContext('max_bytes', IntToStr(AMaxBytes));
+end;
+
+constructor EIAM4DResponseTooLargeException.CreateCopy(ASource: EIAM4DException);
+begin
+  inherited;
+  if ASource is EIAM4DResponseTooLargeException then
+  begin
+    FEndpoint := EIAM4DResponseTooLargeException(ASource).FEndpoint;
+    FMaxBytes := EIAM4DResponseTooLargeException(ASource).FMaxBytes;
+  end;
 end;
 
 { EIAM4DHTTPClientErrorException }

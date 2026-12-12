@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Storage.Crypto.Interfaces.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -61,8 +61,8 @@ type
     scpDefault,
 
     /// <summary>
-    /// Custom provider - user must provide IIAM4DStorageCryptoProvider instance.
-    /// Use this when you need a custom encryption implementation.
+    /// Deprecated, removed in 4.0.0: CreateProvider raises EArgumentException for it. Pass your
+    /// IIAM4DStorageCryptoProvider instance to the storage (TIAM4DAESMemoryTokenStorageRawKey32.Create)
     /// </summary>
     scpCustom);
 

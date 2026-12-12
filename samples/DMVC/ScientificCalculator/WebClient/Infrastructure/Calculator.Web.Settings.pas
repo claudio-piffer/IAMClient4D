@@ -17,7 +17,7 @@ type
     Realm: string;
     /// <summary>Client whose roles the API checks (IAM4D_AUDIENCE).</summary>
     Audience: string;
-    /// <summary>Accept a self-signed Keycloak certificate (IAM4D_ALLOW_SELF_SIGNED).</summary>
+    /// <summary>Accept a self-signed Keycloak certificate (IAM4D_ALLOW_SELF_SIGNED, default false).</summary>
     AllowSelfSigned: Boolean;
     /// <summary>Confidential client of this web app (CALC_WEB_CLIENT_ID, CALC_WEB_CLIENT_SECRET).</summary>
     ClientId: string;
@@ -76,7 +76,7 @@ begin
   Result.KeycloakBaseURL := Result.Issuer.Substring(0, LPos);
   Result.Realm := Result.Issuer.Substring(LPos + REALMS_SEGMENT.Length);
   Result.Audience := dotEnv.Env('IAM4D_AUDIENCE', 'api-server');
-  Result.AllowSelfSigned := dotEnv.Env('IAM4D_ALLOW_SELF_SIGNED', True);
+  Result.AllowSelfSigned := dotEnv.Env('IAM4D_ALLOW_SELF_SIGNED', False);
 
   Result.ClientId := dotEnv.Env('CALC_WEB_CLIENT_ID', 'calculator-web');
   Result.ClientSecret := dotEnv.Env('CALC_WEB_CLIENT_SECRET', '');

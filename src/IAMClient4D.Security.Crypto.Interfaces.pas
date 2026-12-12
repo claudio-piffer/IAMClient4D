@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Security.Crypto.Interfaces.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -62,7 +62,10 @@ type
   TIAM4DCryptoProviderType = (
     /// <summary>Default provider based on compilation defines (LockBox3, TMS or TaurusTLS)</summary>
     cpDefault,
-    /// <summary>Custom provider - user must provide IIAM4DCryptoProvider instance</summary>
+    /// <summary>
+    /// Deprecated, removed in 4.0.0: CreateProvider raises EArgumentException for it. Pass your
+    /// IIAM4DCryptoProvider instance to the overloads that take one
+    /// </summary>
     cpCustom);
 
   /// <summary>

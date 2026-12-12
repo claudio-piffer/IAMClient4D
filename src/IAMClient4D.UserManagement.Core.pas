@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.UserManagement.Core.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -801,6 +801,12 @@ type
     /// and last name (empty clears them), Enabled, EmailVerified, required actions and, when the
     /// record has any, the attributes. Read the user first (GetUser), change it, then update.
     /// </summary>
+    /// <remarks>
+    /// Keycloak keeps what the request does not carry (credentials, federation link, the attributes
+    /// when the record has none). The attributes of the record replace all the attributes of the user:
+    /// one missing from AllAttributes is removed, except an unmanaged attribute that the user profile
+    /// hides (Keycloak 24+, checked on 26.8). A record read with GetUser loses nothing.
+    /// </remarks>
     procedure UpdateUser(const AUser: TIAM4DUser);
     function UpdateUsers(const AUsers: TArray<TIAM4DUser>;
       const ACancellationToken: IAsyncOperation = nil): TArray<TIAM4DOperationResult>;
@@ -848,10 +854,35 @@ type
     // Session Management
     // ========================================================================
 
+    /// <summary>
+    /// Ends the regular sessions of the user. Offline sessions stay, and their refresh tokens keep
+    /// working (Keycloak 26.8).
+    /// </summary>
     procedure LogoutUser(const AUserID: string);
+    /// <summary>
+    /// Regular sessions of the user; offline sessions are not listed.
+    /// </summary>
     function GetUserSessions(const AUserID: string): TArray<TIAM4DUserSession>;
     function GetUserSessionCount(const AUserID: string): Integer;
+    /// <summary>
+    /// Ends ASessionID, a regular session of AUserID (one of GetUserSessions).
+    /// </summary>
+    /// <remarks>
+    /// Limit: an offline session has its own ID and is not among the sessions of the user, so it
+    /// raises EIAM4DHTTPNotFoundException and stays. Finding it would take one request per client
+    /// (offline-sessions/{client}); RevokeUserConsent ends the offline sessions of a client.
+    /// </remarks>
+    /// <exception cref="EIAM4DHTTPNotFoundException">Not a regular session of AUserID</exception>
     procedure RevokeUserSession(const AUserID: string; const ASessionID: string);
+    /// <summary>
+    /// Revokes the consent of AUserID to the client AClientID (its clientId, not the internal id) and
+    /// the offline tokens of that client (DELETE /users/{id}/consents/{clientId}): their refresh
+    /// tokens are refused afterwards (Keycloak 26.8). The regular sessions stay (LogoutUser,
+    /// RevokeUserSession).
+    /// </summary>
+    /// <exception cref="EIAM4DHTTPNotFoundException">Unknown user or client, or the user has neither
+    /// a consent nor an offline token of that client (nothing to revoke)</exception>
+    procedure RevokeUserConsent(const AUserID: string; const AClientID: string);
 
     // ========================================================================
     // Federated Identity Management
@@ -1331,14 +1362,14 @@ type
     // ========================================================================
 
     /// <summary>
-    /// Logs out a user by revoking all their active sessions.
+    /// Logs out a user by revoking all their regular sessions (offline sessions stay: see LogoutUser).
     /// </summary>
     /// <param name="AUserID">The user ID</param>
     /// <returns>Promise completing when user is logged out</returns>
     function LogoutUserAsync(const AUserID: string): IAsyncVoidPromise;
 
     /// <summary>
-    /// Retrieves all active sessions for a user.
+    /// Retrieves the regular sessions of a user (offline sessions are not listed).
     /// </summary>
     /// <param name="AUserID">The user ID</param>
     /// <returns>Promise resolving to array of active sessions</returns>
@@ -1352,12 +1383,21 @@ type
     function GetUserSessionCountAsync(const AUserID: string): IAsyncPromise<Integer>;
 
     /// <summary>
-    /// Revokes a specific user session.
+    /// Revokes a regular session of the user (an offline one is not found: see RevokeUserSession).
     /// </summary>
     /// <param name="AUserID">The user ID</param>
     /// <param name="ASessionID">The session ID to revoke</param>
     /// <returns>Promise completing when session is revoked</returns>
     function RevokeUserSessionAsync(const AUserID: string; const ASessionID: string): IAsyncVoidPromise;
+
+    /// <summary>
+    /// Revokes the consent of the user to a client and the offline tokens of that client (see
+    /// RevokeUserConsent).
+    /// </summary>
+    /// <param name="AUserID">The user ID</param>
+    /// <param name="AClientID">The clientId of the client (not its internal id)</param>
+    /// <returns>Promise completing when the consent is revoked</returns>
+    function RevokeUserConsentAsync(const AUserID: string; const AClientID: string): IAsyncVoidPromise;
 
     // ========================================================================
     // Federated Identity Management

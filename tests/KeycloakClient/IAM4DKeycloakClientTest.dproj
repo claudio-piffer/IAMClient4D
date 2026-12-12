@@ -42,13 +42,14 @@
     <PropertyGroup Condition="'$(Base)'!=''">
         <DCC_DcuOutput>..\dcu\KeycloakClient\$(Platform)\$(Config)</DCC_DcuOutput>
         <DCC_ExeOutput>..\bin\KeycloakClient\$(Platform)\$(Config)</DCC_ExeOutput>
+        <DCC_Define>IAM4D_TEST_HOOKS;$(DCC_Define)</DCC_Define>
         <DCC_E>false</DCC_E>
         <DCC_N>false</DCC_N>
         <DCC_S>false</DCC_S>
         <DCC_F>false</DCC_F>
         <DCC_K>false</DCC_K>
         <DCC_Namespace>System;Xml;Data;Datasnap;Web;Soap;$(DCC_Namespace)</DCC_Namespace>
-        <DCC_UnitSearchPath>..\..\src;..\..\src\Lib\DelphiCSPRNG\src;..\..\src\Lib\LockBox3\ciphers;..\..\src\Lib\LockBox3\cryptography;..\..\src\Lib\LockBox3\hashes;..\..\src\Lib\LockBox3\library surface;..\..\src\Lib\LockBox3\RSA;..\..\src\Lib\LockBox3\utilities;$(DCC_UnitSearchPath)</DCC_UnitSearchPath>
+        <DCC_UnitSearchPath>..\..\src;..\..\src\Lib\LockBox3\ciphers;..\..\src\Lib\LockBox3\cryptography;..\..\src\Lib\LockBox3\hashes;..\..\src\Lib\LockBox3\library surface;..\..\src\Lib\LockBox3\RSA;..\..\src\Lib\LockBox3\utilities;$(DCC_UnitSearchPath)</DCC_UnitSearchPath>
         <UsingDelphiRTL>true</UsingDelphiRTL>
         <SanitizedProjectName>IAM4DKeycloakClientTest</SanitizedProjectName>
         <VerInfo_Locale>1040</VerInfo_Locale>
@@ -82,6 +83,7 @@
         <DelphiCompile Include="$(MainSource)">
             <MainSource>MainSource</MainSource>
         </DelphiCompile>
+        <DCCReference Include="..\LateFinalizationU.pas"/>
         <DCCReference Include="TestRSASignerU.pas"/>
         <BuildConfiguration Include="Base">
             <Key>Base</Key>

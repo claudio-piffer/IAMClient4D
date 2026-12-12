@@ -10,6 +10,8 @@
         <TargetedPlatforms>131</TargetedPlatforms>
         <AppType>Console</AppType>
         <ProjectName Condition="'$(ProjectName)'==''">CalculatorControllersServer</ProjectName>
+        <!-- DMVCFramework folder (override with /p:DMVCDir=... or the DMVCDir environment variable) -->
+        <DMVCDir Condition="'$(DMVCDir)'==''">$(MSBuildProjectDirectory)\..\..\..\..\src\Lib\delphimvcframework</DMVCDir>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Config)'=='Base' or '$(Base)'!=''">
         <Base>true</Base>
@@ -97,7 +99,7 @@
         <DCC_F>false</DCC_F>
         <DCC_K>false</DCC_K>
         <DCC_Namespace>System;Xml;Data;Datasnap;Web;Soap;$(DCC_Namespace)</DCC_Namespace>
-        <DCC_UnitSearchPath>..\..\..\..\src;..\..\..\..\src\DMVCMiddleware;..\..\..\..\src\Lib\delphimvcframework\sources;..\..\..\..\src\Lib\delphimvcframework\lib\loggerpro;..\..\..\..\src\Lib\delphimvcframework\lib\swagdoc\Source;..\..\..\..\src\Lib\delphimvcframework\lib\dmustache;..\..\..\..\src\Lib\DelphiCSPRNG\src;..\..\..\..\src\Lib\LockBox3\ciphers;..\..\..\..\src\Lib\LockBox3\cryptography;..\..\..\..\src\Lib\LockBox3\hashes;..\..\..\..\src\Lib\LockBox3\library surface;..\..\..\..\src\Lib\LockBox3\RSA;..\..\..\..\src\Lib\LockBox3\utilities;$(DCC_UnitSearchPath)</DCC_UnitSearchPath>
+        <DCC_UnitSearchPath>..\..\..\..\src;..\..\..\..\src\DMVC;$(DMVCDir)\sources;$(DMVCDir)\lib\loggerpro;$(DMVCDir)\lib\swagdoc\Source;$(DMVCDir)\lib\dmustache;..\..\..\..\src\Lib\LockBox3\ciphers;..\..\..\..\src\Lib\LockBox3\cryptography;..\..\..\..\src\Lib\LockBox3\hashes;..\..\..\..\src\Lib\LockBox3\library surface;..\..\..\..\src\Lib\LockBox3\RSA;..\..\..\..\src\Lib\LockBox3\utilities;$(DCC_UnitSearchPath)</DCC_UnitSearchPath>
         <UsingDelphiRTL>true</UsingDelphiRTL>
         <SanitizedProjectName>CalculatorControllersServer</SanitizedProjectName>
         <VerInfo_Locale>1040</VerInfo_Locale>

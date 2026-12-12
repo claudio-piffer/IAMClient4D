@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Security.Core.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -109,7 +109,9 @@ type
     procedure SetCacheTTL(ASeconds: Integer);
 
     /// <summary>
-    /// Sets SSL validation mode for JWKS URL fetching.
+    /// Sets SSL validation mode for JWKS URL fetching. TIAM4DJWKSProvider raises
+    /// EIAM4DInvalidConfigurationException for another mode while its certificate validator is held
+    /// by another component too (TIAM4DSSLCertificateValidator.ClaimValidationMode).
     /// </summary>
     procedure SetSSLValidationMode(AMode: TIAM4DSSLValidationMode);
   end;
@@ -210,6 +212,186 @@ type
     property AudienceValidationEnabled: Boolean read GetAudienceValidationEnabled write SetAudienceValidationEnabled;
   end;
 
+  /// <summary>
+  /// Reads a JWK as the signature verifiers need it: key type and binary parameters.
+  /// </summary>
+  TIAM4DJWKReader = class sealed
+  public
+    /// <summary>
+    /// True for canonical base64url (RFC 7515 2): alphabet A-Z a-z 0-9 - _, no padding, no length
+    /// of 4n+1, unused bits of the last character zero. The RTL decoder skips other characters and
+    /// drops those bits, so different strings would give the same bytes. False for an empty string.
+    /// </summary>
+    class function IsCanonicalBase64URL(const AValue: string): Boolean; static;
+
+    /// <summary>
+    /// The parameter AName of AJWK (n, e, x, y: RFC 7518 6): a JSON string in canonical base64url.
+    /// False when it is absent, not a string, not canonical or empty.
+    /// </summary>
+    class function TryGetBytes(const AJWK: TJSONObject; const AName: string; out ABytes: TBytes): Boolean; static;
+
+    /// <summary>
+    /// True when the member AName of AJWK is the JSON string AValue, case-sensitive (crv, alg).
+    /// False when it is absent or of another JSON type; never raises.
+    /// </summary>
+    class function HasString(const AJWK: TJSONObject; const AName, AValue: string): Boolean; static;
+
+    /// <summary>
+    /// True when the kty of AJWK is the string AKeyType (RFC 7517 4.1, case-sensitive).
+    /// </summary>
+    class function HasKeyType(const AJWK: TJSONObject; const AKeyType: string): Boolean; static;
+
+    /// <summary>
+    /// RSA public key of AJWK (RFC 7518 6.3.1): kty RSA, n and e in canonical base64url, a key
+    /// TIAM4DRSAPublicKey.IsValid accepts (so at least MinModulusBits). n as published, leading
+    /// zero bytes included. False, both empty, otherwise.
+    /// </summary>
+    class function TryGetRSAPublicKey(const AJWK: TJSONObject; out AModulus, AExponent: TBytes): Boolean; static;
+
+    /// <summary>
+    /// Coordinate size in bytes of the JWK curve ACurveName (case-sensitive): P-256 32, P-384 48,
+    /// P-521 66; 0 for any other.
+    /// </summary>
+    class function ECCoordinateSize(const ACurveName: string): Integer; static;
+
+    /// <summary>
+    /// EC public key of AJWK on the curve ACurveName (RFC 7518 6.2.1): kty EC, crv ACurveName, x and
+    /// y in canonical base64url, each ECCoordinateSize bytes. The crypto provider checks that the
+    /// point is on the curve. False, both empty, otherwise.
+    /// </summary>
+    class function TryGetECPublicKey(const AJWK: TJSONObject; const ACurveName: string;
+      out AX, AY: TBytes): Boolean; static;
+
+    /// <summary>
+    /// True when a signature verifier can use AJWK: TryGetRSAPublicKey, or TryGetECPublicKey on its
+    /// own crv. TIAM4DJWKSProvider caches only such keys.
+    /// </summary>
+    class function IsUsablePublicKey(const AJWK: TJSONObject): Boolean; static;
+  end;
+
 implementation
+
+uses
+  System.NetEncoding,
+  IAMClient4D.Security.Crypto.Interfaces;
+
+{ TIAM4DJWKReader }
+
+class function TIAM4DJWKReader.IsCanonicalBase64URL(const AValue: string): Boolean;
+var
+  C: Char;
+  LValue: Integer;
+begin
+  if (AValue = '') or (Length(AValue) mod 4 = 1) then
+    Exit(False);
+  for C in AValue do
+    if not CharInSet(C, ['A'..'Z', 'a'..'z', '0'..'9', '-', '_']) then
+      Exit(False);
+  // 4n+2 characters: the last carries 2 bits of data and 4 unused; 4n+3: 4 bits and 2 unused
+  C := AValue[High(AValue)];
+  case C of
+    'A'..'Z': LValue := Ord(C) - Ord('A');
+    'a'..'z': LValue := Ord(C) - Ord('a') + 26;
+    '0'..'9': LValue := Ord(C) - Ord('0') + 52;
+    '-': LValue := 62;
+  else
+    LValue := 63;
+  end;
+  case Length(AValue) mod 4 of
+    2: Result := (LValue and $0F) = 0;
+    3: Result := (LValue and $03) = 0;
+  else
+    Result := True;
+  end;
+end;
+
+class function TIAM4DJWKReader.TryGetBytes(const AJWK: TJSONObject; const AName: string;
+  out ABytes: TBytes): Boolean;
+var
+  LValue: TJSONValue;
+begin
+  ABytes := nil;
+  if not Assigned(AJWK) then
+    Exit(False);
+  LValue := AJWK.Values[AName];
+  // TJSONNumber descends from TJSONString: a number is not a base64url string
+  if not (LValue is TJSONString) or (LValue is TJSONNumber) or
+    not IsCanonicalBase64URL(TJSONString(LValue).Value) then
+    Exit(False);
+  ABytes := TNetEncoding.Base64URL.DecodeStringToBytes(TJSONString(LValue).Value);
+  Result := Length(ABytes) > 0;
+end;
+
+class function TIAM4DJWKReader.HasString(const AJWK: TJSONObject; const AName, AValue: string): Boolean;
+var
+  LValue: TJSONValue;
+begin
+  if not Assigned(AJWK) then
+    Exit(False);
+  LValue := AJWK.Values[AName];
+  Result := (LValue is TJSONString) and not (LValue is TJSONNumber) and
+    (TJSONString(LValue).Value = AValue);
+end;
+
+class function TIAM4DJWKReader.HasKeyType(const AJWK: TJSONObject; const AKeyType: string): Boolean;
+begin
+  Result := HasString(AJWK, 'kty', AKeyType);
+end;
+
+class function TIAM4DJWKReader.TryGetRSAPublicKey(const AJWK: TJSONObject;
+  out AModulus, AExponent: TBytes): Boolean;
+begin
+  Result := HasKeyType(AJWK, 'RSA') and TryGetBytes(AJWK, 'n', AModulus) and
+    TryGetBytes(AJWK, 'e', AExponent) and TIAM4DRSAPublicKey.IsValid(AModulus, AExponent);
+  if not Result then
+  begin
+    AModulus := nil;
+    AExponent := nil;
+  end;
+end;
+
+class function TIAM4DJWKReader.ECCoordinateSize(const ACurveName: string): Integer;
+begin
+  if ACurveName = 'P-256' then
+    Result := 32
+  else if ACurveName = 'P-384' then
+    Result := 48
+  else if ACurveName = 'P-521' then
+    Result := 66
+  else
+    Result := 0;
+end;
+
+class function TIAM4DJWKReader.TryGetECPublicKey(const AJWK: TJSONObject; const ACurveName: string;
+  out AX, AY: TBytes): Boolean;
+var
+  LSize: Integer;
+begin
+  // The curve of the algorithm (no cross-curve key confusion); x and y of the full coordinate
+  // size (RFC 7518 6.2.1.2, 6.2.1.3)
+  LSize := ECCoordinateSize(ACurveName);
+  Result := (LSize > 0) and HasKeyType(AJWK, 'EC') and HasString(AJWK, 'crv', ACurveName) and
+    TryGetBytes(AJWK, 'x', AX) and TryGetBytes(AJWK, 'y', AY) and
+    (Length(AX) = LSize) and (Length(AY) = LSize);
+  if not Result then
+  begin
+    AX := nil;
+    AY := nil;
+  end;
+end;
+
+class function TIAM4DJWKReader.IsUsablePublicKey(const AJWK: TJSONObject): Boolean;
+var
+  LFirst, LSecond: TBytes;
+  LCurve: TJSONValue;
+begin
+  if HasKeyType(AJWK, 'RSA') then
+    Exit(TryGetRSAPublicKey(AJWK, LFirst, LSecond));
+  if not HasKeyType(AJWK, 'EC') then
+    Exit(False);
+  LCurve := AJWK.Values['crv'];
+  Result := (LCurve is TJSONString) and not (LCurve is TJSONNumber) and
+    TryGetECPublicKey(AJWK, TJSONString(LCurve).Value, LFirst, LSecond);
+end;
 
 end.

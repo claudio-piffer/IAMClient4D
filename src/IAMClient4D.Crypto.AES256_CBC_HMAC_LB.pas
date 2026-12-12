@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Crypto.AES256_CBC_HMAC_LB.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -30,10 +30,8 @@ uses
   System.Classes,
   System.Hash,
   uTPLb_AES,
-  uTPLb_CBC,
   uTPLb_BlockCipher,
   uTPLb_StreamCipher,
-  uTPLb_StreamToBlock,
   IAMClient4D.Common.CryptoUtils,
   IAMClient4D.Exceptions;
 
@@ -47,20 +45,21 @@ type
   /// AES-256-CBC encryption using LockBox library.
   /// </summary>
   /// <remarks>
-  /// Provides AES-256 in CBC mode with random IV generation.
-  /// IV seed: 8 CSPRNG bytes prepended to the ciphertext (IV = seed || 8 zero bytes);
-  /// the ciphertext is as long as the plaintext.
+  /// Standard AES-256-CBC (NIST SP 800-38A) with PKCS#7 padding, on the AES block cipher of LockBox3.
+  /// Output: IV (16 CSPRNG bytes) || ciphertext (plaintext padded to a multiple of 16 bytes, 1 to 16
+  /// bytes of padding). Decrypt checks the padding: authenticate the frame before decrypting it, as
+  /// the storage provider does (Encrypt-then-MAC), so that the padding check is no oracle.
   /// Thread-safety: Not thread-safe. Create separate instance per thread.
-  /// Memory: Destructor securely clears key material.
+  /// Memory: Destructor securely clears key material; the buffers holding plaintext are wiped.
   /// Library: Uses TurboPower LockBox for AES implementation.
   /// </remarks>
   TLB_AES256CBC = class
+  public const
+    BLOCK_SIZE = 16;
   private
     FAES: IBlockCipher;
-    FCBC: IBlockChainingModel;
-    FSC: IStreamCipher;
-    FSel: IBlockCipherSelector;
     FKey: TSymetricKey;
+    FCodec: IBlockCodec;
   public
     /// <summary>
     /// Creates AES-256-CBC cipher with 32-byte encryption key
@@ -69,32 +68,22 @@ type
     destructor Destroy; override;
 
     /// <summary>
-    /// Encrypts plaintext, returns ciphertext with IV prepended
+    /// Encrypts plaintext, returns IV || ciphertext (fresh random IV)
     /// </summary>
     function Encrypt(const Plain: TBytes): TBytes;
 
     /// <summary>
-    /// Decrypts ciphertext with IV, returns plaintext
+    /// Decrypts IV || ciphertext, returns plaintext
     /// </summary>
-    function Decrypt(const CipherWithSeed: TBytes): TBytes;
+    /// <exception cref="EAES256RawException">Length not a multiple of 16 bytes, shorter than two
+    /// blocks, or invalid padding</exception>
+    function Decrypt(const CipherWithIV: TBytes): TBytes;
   end;
 
 implementation
 
-type
-  TMinimalSelector = class(TInterfacedObject, IBlockCipherSelector, IBlockCipherSelectorEx2)
-  private
-    FBlock: IBlockCipher;
-    FChain: IBlockChainingModel;
-    FAdv: TSymetricEncryptionOptionSet;
-    procedure SetIVSeed(Mem: TMemoryStream); 
-  public
-    constructor Create(const B: IBlockCipher; const C: IBlockChainingModel);
-    function GetBlockCipher: IBlockCipher;
-    function GetChainMode: IBlockChainingModel;
-    function GetAdvancedOptions2: TSymetricEncryptionOptionSet;
-    function hasOnSetIVHandler(var Proc: TSetMemStreamProc): boolean;
-  end;
+uses
+  IAMClient4D.Common.SecureMemory;
 
 procedure DeriveFromRawKey32(const Key32: TBytes; out Kenc, Kmac: TBytes);
 begin
@@ -104,49 +93,6 @@ begin
   Kmac := THashSHA2.GetHMACAsBytes(TEncoding.ASCII.GetBytes('mac'), Key32, THashSHA2.TSHA2Version.SHA256);
 end;
 
-constructor TMinimalSelector.Create(const B: IBlockCipher; const C: IBlockChainingModel);
-begin
-  inherited Create;
-  FBlock := B;
-  FChain := C;
-  FAdv := [];
-end;
-
-function TMinimalSelector.GetAdvancedOptions2: TSymetricEncryptionOptionSet;
-begin
-  Result := FAdv;
-end;
-
-function TMinimalSelector.GetBlockCipher: IBlockCipher;
-begin
-  Result := FBlock;
-end;
-
-function TMinimalSelector.GetChainMode: IBlockChainingModel;
-begin
-  Result := FChain;
-end;
-
-procedure TMinimalSelector.SetIVSeed(Mem: TMemoryStream);
-const
-  // LockBox3 emits the first 8 bytes of the IV and zero-fills the rest (uTPLb_StreamToBlock)
-  IV_SEED_SIZE = 8;
-var
-  LSeed: TBytes;
-begin
-  // Replaces the seed LockBox3 took from its global LCG (predictable, unsynchronized);
-  // bytes appended after the IV were never used
-  LSeed := TIAM4DCryptoUtils.GenerateSecureRandomBytes(IV_SEED_SIZE);
-  Mem.Position := 0;
-  Mem.WriteBuffer(LSeed[0], IV_SEED_SIZE);
-end;
-
-function TMinimalSelector.hasOnSetIVHandler(var Proc: TSetMemStreamProc): boolean;
-begin
-  Proc := Self.SetIVSeed;
-  Result := True;
-end;
-
 constructor TLB_AES256CBC.Create(const Kenc32: TBytes);
 var
   LSeed: TBytesStream;
@@ -154,10 +100,6 @@ begin
   if Length(Kenc32) <> 32 then
     raise EAES256RawException.Create('Kenc must be 32 bytes.');
   FAES := TAES.Create(256);
-  FCBC := TCBC.Create;
-  FSC := TStreamToBlock_Adapter.Create;
-  FSel := TMinimalSelector.Create(FAES, FCBC);
-  FSC := FSC.Parameterize(FSel);
 
   LSeed := TBytesStream.Create(Kenc32);
   try
@@ -165,10 +107,15 @@ begin
   finally
     LSeed.Free;
   end;
+  // References FKey, which it does not own: released before it
+  FCodec := FAES.MakeBlockCodec(FKey);
 end;
 
 destructor TLB_AES256CBC.Destroy;
 begin
+  // TAESBlockCodec.Destroy zeroes its state
+  FCodec := nil;
+  // TAESKey.Destroy zeroes the expanded key (Burn), which starts with the key itself
   FKey.Free;
 
   inherited;
@@ -176,47 +123,88 @@ end;
 
 function TLB_AES256CBC.Encrypt(const Plain: TBytes): TBytes;
 var
-  LInBS, LOutBS: TBytesStream;
-  LEnc: IStreamEncryptor;
+  LIV, LIn, LOut: TBytes;
+  LInStream, LOutStream: TBytesStream;
+  LPad: Byte;
+  LBlocks, I, J, LOffset: Integer;
 begin
-  LInBS := TBytesStream.Create(Plain);
-  LOutBS := TBytesStream.Create;
+  // PKCS#7: 1 to BLOCK_SIZE bytes, each the padding length
+  LPad := BLOCK_SIZE - Length(Plain) mod BLOCK_SIZE;
+  LBlocks := (Length(Plain) + LPad) div BLOCK_SIZE;
+  LIV := TIAM4DCryptoUtils.GenerateSecureRandomBytes(BLOCK_SIZE);
+  SetLength(Result, (LBlocks + 1) * BLOCK_SIZE);
+  Move(LIV[0], Result[0], BLOCK_SIZE);
+
+  // Fixed-size streams over arrays of their own: wiped below, never reallocated
+  SetLength(LIn, BLOCK_SIZE);
+  SetLength(LOut, BLOCK_SIZE);
+  LInStream := TBytesStream.Create(LIn);
+  LOutStream := TBytesStream.Create(LOut);
   try
-    LEnc := FSC.Start_Encrypt(FKey, LOutBS);
-    LEnc.Encrypt(LInBS);
-    LEnc.End_Encrypt;
-    SetLength(Result, LOutBS.Size);
-    if LOutBS.Size > 0 then
+    for I := 0 to LBlocks - 1 do
     begin
-      LOutBS.Position := 0;
-      LOutBS.ReadBuffer(Result[0], LOutBS.Size);
+      // Plaintext block xor the previous ciphertext block (the IV for the first): Result[LOffset]
+      for J := 0 to BLOCK_SIZE - 1 do
+      begin
+        LOffset := I * BLOCK_SIZE + J;
+        if LOffset < Length(Plain) then
+          LIn[J] := Plain[LOffset] xor Result[LOffset]
+        else
+          LIn[J] := LPad xor Result[LOffset];
+      end;
+      FCodec.Encrypt_Block(LInStream, LOutStream);
+      Move(LOut[0], Result[(I + 1) * BLOCK_SIZE], BLOCK_SIZE);
     end;
   finally
-    LInBS.Free;
-    LOutBS.Free;
+    FCodec.Burn;
+    LInStream.Free;
+    LOutStream.Free;
+    SecureZero(LIn);
   end;
 end;
 
-function TLB_AES256CBC.Decrypt(const CipherWithSeed: TBytes): TBytes;
+function TLB_AES256CBC.Decrypt(const CipherWithIV: TBytes): TBytes;
 var
-  LInBS, LOutBS: TBytesStream;
-  LDec: IStreamDecryptor;
+  LIn, LOut, LPlain: TBytes;
+  LInStream, LOutStream: TBytesStream;
+  LPad: Byte;
+  LBlocks, I, J: Integer;
+  LValid: Boolean;
 begin
-  LInBS := TBytesStream.Create(CipherWithSeed);
-  LOutBS := TBytesStream.Create;
+  if (Length(CipherWithIV) < 2 * BLOCK_SIZE) or (Length(CipherWithIV) mod BLOCK_SIZE <> 0) then
+    raise EAES256RawException.Create('AES-256-CBC: the IV and ciphertext must be whole blocks, at least two.');
+  LBlocks := Length(CipherWithIV) div BLOCK_SIZE - 1;
+
+  SetLength(LIn, BLOCK_SIZE);
+  SetLength(LOut, BLOCK_SIZE);
+  SetLength(LPlain, LBlocks * BLOCK_SIZE);
+  LInStream := TBytesStream.Create(LIn);
+  LOutStream := TBytesStream.Create(LOut);
   try
-    LDec := FSC.Start_Decrypt(FKey, LOutBS);
-    LDec.Decrypt(LInBS);
-    LDec.End_Decrypt;
-    SetLength(Result, LOutBS.Size);
-    if LOutBS.Size > 0 then
+    for I := 0 to LBlocks - 1 do
     begin
-      LOutBS.Position := 0;
-      LOutBS.ReadBuffer(Result[0], LOutBS.Size);
+      Move(CipherWithIV[(I + 1) * BLOCK_SIZE], LIn[0], BLOCK_SIZE);
+      FCodec.Decrypt_Block(LOutStream, LInStream);
+      for J := 0 to BLOCK_SIZE - 1 do
+        LPlain[I * BLOCK_SIZE + J] := LOut[J] xor CipherWithIV[I * BLOCK_SIZE + J];
     end;
+
+    LPad := LPlain[High(LPlain)];
+    LValid := (LPad >= 1) and (LPad <= BLOCK_SIZE);
+    if LValid then
+      for J := Length(LPlain) - LPad to High(LPlain) do
+        LValid := LValid and (LPlain[J] = LPad);
+    if not LValid then
+      raise EAES256RawException.Create('AES-256-CBC: invalid padding.');
+
+    // A copy, not SetLength: a shrunk array may be moved, leaving the plaintext in the freed block
+    Result := Copy(LPlain, 0, Length(LPlain) - LPad);
   finally
-    LInBS.Free;
-    LOutBS.Free;
+    FCodec.Burn;
+    LInStream.Free;
+    LOutStream.Free;
+    SecureZero(LOut);
+    SecureZero(LPlain);
   end;
 end;
 

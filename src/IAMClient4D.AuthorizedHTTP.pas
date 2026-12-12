@@ -50,6 +50,8 @@ type
   /// Configure TLS, proxy and timeouts on HTTPClient, or pass a client to the constructor.
   /// Not thread-safe: one instance per thread (they can share the IIAM4DClient).
   /// A body stream is sent again from its starting position on the retry: it must be seekable.
+  /// MaxResponseBytes > 0 limits the response body and sends each request through
+  /// TIAM4DHTTPClientFactory.Execute (see the property).
   /// </remarks>
   TIAM4DAuthorizedHTTPClient = class
   private
@@ -58,6 +60,7 @@ type
     FOwnsHTTPClient: Boolean;
     FRetryOnUnauthorized: Boolean;
     FAllowInsecureHTTP: Boolean;
+    FMaxResponseBytes: Int64;
     function Send(const AMethod, AURL, AToken: string; const ABody: TStream;
       const AHeaders: TNetHeaders): IHTTPResponse;
   public
@@ -94,6 +97,18 @@ type
     property RetryOnUnauthorized: Boolean read FRetryOnUnauthorized write FRetryOnUnauthorized;
     /// <summary>Bearer over plain HTTP to a host other than the loopback; default False, tests only</summary>
     property AllowInsecureHTTP: Boolean read FAllowInsecureHTTP write FAllowInsecureHTTP;
+    /// <summary>
+    /// Longest response body read (bytes), whatever the status; default 0, no limit.
+    /// </summary>
+    /// <remarks>
+    /// 0 or less: THTTPClient.Execute as it is, its exceptions included. Greater than 0: each request
+    /// goes through TIAM4DHTTPClientFactory.Execute with this limit. A longer body raises
+    /// EIAM4DResponseTooLargeException, a 401 included: no retry, the token is not invalidated. Network
+    /// errors then raise the exceptions of the library (EIAM4DNetworkTimeoutException with
+    /// HTTPClient.ResponseTimeout as the deadline of the whole request, EIAM4DSSLCertificateException,
+    /// EIAM4DNetworkUnreachableException), not ENetException.
+    /// </remarks>
+    property MaxResponseBytes: Int64 read FMaxResponseBytes write FMaxResponseBytes;
   end;
 
 implementation
@@ -152,6 +167,8 @@ begin
   LHeaders := LHeaders + [TNetHeader.Create(HEADER_AUTHORIZATION, 'Bearer ' + AToken)];
   // Before each request: HTTPClient is public and may have been changed since the constructor
   FHTTPClient.HandleRedirects := False;
+  if FMaxResponseBytes > 0 then
+    Exit(TIAM4DHTTPClientFactory.Execute(FHTTPClient, AMethod, AURL, ABody, LHeaders, FMaxResponseBytes));
   LRequest := FHTTPClient.GetRequest(AMethod, AURL);
   LRequest.SourceStream := ABody;
   Result := FHTTPClient.Execute(LRequest, nil, LHeaders);

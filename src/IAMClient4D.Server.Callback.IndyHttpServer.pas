@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Server.Callback.IndyHttpServer.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -46,29 +46,46 @@ type
   /// TIAM4DCallbackServerScheduler in the implementation).
   /// Port binding: Validates port > 0 and automatically adds leading '/' to redirect path.
   /// HTML responses: Generates styled HTML pages for success/error/listening states.
-  /// Error handling: OAuth2 error responses (error/error_description) go to the callback handler,
-  /// which ends the login with them or rejects them (error page, login still waiting).
+  /// Success page: sent when the handler accepts the callback, before the code is exchanged; its
+  /// text only sends the user back to the application, which shows how the login ended.
+  /// Error handling: OAuth2 error responses (error/error_description, also with a code) go to the
+  /// callback handler, which ends the login with them or rejects them (error page, login still waiting).
   /// Every value of the request shown in a page is HTML-escaped.
+  /// Response headers: Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline';
+  /// frame-ancestors 'none'" and X-Frame-Options DENY on every response: a page set with
+  /// SetPageTexts runs no script and loads nothing (images, style sheets, fonts); inline styles only.
+  /// Connections: each read waits at most 15 s; then the connection is closed if its request line
+  /// has not arrived, or the request is answered with the headers received. An idle connection
+  /// does not keep a thread.
   /// Favicon: Returns 204 No Content for /favicon.ico requests.
   /// </remarks>
   TIAM4DIndyHttpCallbackServer = class(TInterfacedObject, IIAM4DHttpCallbackServer)
   private
     FServer: TIdHTTPServer;
-    // Serializes Stop: the thread of the callback request and the caller may stop at once
+    // Serializes Stop, Start and SetCallbackHandler: the thread of the callback request and the caller
+    // may stop at once, and a start or a callback set during a stop would be undone by its end
     FStopLock: TObject;
+    // Written under FStopLock and FCallbackLock, read by the connection threads under FCallbackLock
+    // only (a leaf: they never wait for FStopLock, which a stop holds while it waits for them)
     FCallback: TProc< TIAM4DCallbackResponseType, string >;
+    FCallbackLock: TObject;
     FPort: Word;
     FRedirectPath: string;
+    // Read by the connection threads, written by SetPageTexts: under FPageTextsLock
     FPageTexts: TIAM4DCallbackPageTexts;
+    FPageTextsLock: TObject;
     // Requests being answered: Stop lets them send their page
     FActiveRequests: Integer;
 
+    procedure DoConnect(AContext: TIdContext);
     procedure DoCommandGet(AContext: TIdContext; ARequestInfo: TIdHTTPRequestInfo; AResponseInfo: TIdHTTPResponseInfo);
     procedure HandleCommandGet(ARequestInfo: TIdHTTPRequestInfo; AResponseInfo: TIdHTTPResponseInfo);
     procedure DoStopLocked;
+    procedure SetCallback(const AValue: TProc< TIAM4DCallbackResponseType, string >);
   protected
     /// <summary>
-    /// Starts HTTP server on configured port.
+    /// Starts HTTP server on configured port. Waits for a Stop in progress: not to be called on a
+    /// connection thread of this server (in its callback).
     /// </summary>
     procedure Start;
     /// <summary>
@@ -80,7 +97,7 @@ type
     /// </summary>
     function IsRunning: Boolean;
     /// <summary>
-    /// Sets callback handler for OAuth2 redirects.
+    /// Sets callback handler for OAuth2 redirects. Waits for a Stop in progress, as Start.
     /// </summary>
     procedure SetCallbackHandler(const Handler: TProc< TIAM4DCallbackResponseType, string >);
     /// <summary>
@@ -88,33 +105,50 @@ type
     /// </summary>
     function GetHtmlBasePage(const ATitle, AHeading, ABody: string; const AHeadingStyle: string = ''): string;
     /// <summary>
-    /// Returns HTML success page.
+    /// Returns HTML page of an accepted callback (the code is not exchanged yet).
     /// </summary>
-    function GetHtmlAuthSuccessPage: string;
+    function GetHtmlAuthSuccessPage: string; overload;
+    /// <summary>The same page with ATexts: one set of texts for the whole answer.</summary>
+    function GetHtmlAuthSuccessPage(const ATexts: TIAM4DCallbackPageTexts): string; overload;
     /// <summary>
     /// Returns HTML error page with error message.
     /// </summary>
-    function GetHtmlAuthErrorPage(const AErrorMessage: string): string;
+    function GetHtmlAuthErrorPage(const AErrorMessage: string): string; overload;
+    /// <summary>The same page with ATexts: one set of texts for the whole answer.</summary>
+    function GetHtmlAuthErrorPage(const ATexts: TIAM4DCallbackPageTexts; const AErrorMessage: string): string;
+      overload;
     /// <summary>
     /// Returns HTML page for missing callback handler.
     /// </summary>
-    function GetHtmlCallbackHandlerNotSet: string;
+    function GetHtmlCallbackHandlerNotSet: string; overload;
+    /// <summary>The same page with ATexts: one set of texts for the whole answer.</summary>
+    function GetHtmlCallbackHandlerNotSet(const ATexts: TIAM4DCallbackPageTexts): string; overload;
     /// <summary>
     /// Returns HTML page for non-IAM callback requests.
     /// </summary>
-    function GetHtmlNotIAMCallbackPage: string;
+    function GetHtmlNotIAMCallbackPage: string; overload;
+    /// <summary>The same page with ATexts: one set of texts for the whole answer.</summary>
+    function GetHtmlNotIAMCallbackPage(const ATexts: TIAM4DCallbackPageTexts): string; overload;
     /// <summary>
     /// Returns HTML page shown when server is listening.
     /// </summary>
-    function GetHtmlAppListeningPage: string;
+    function GetHtmlAppListeningPage: string; overload;
+    /// <summary>The same page with ATexts: one set of texts for the whole answer.</summary>
+    function GetHtmlAppListeningPage(const ATexts: TIAM4DCallbackPageTexts): string; overload;
     /// <summary>
     /// Returns HTML 404 not found page.
     /// </summary>
-    function GetHtmlNotFoundPage: string;
+    function GetHtmlNotFoundPage: string; overload;
+    /// <summary>The same page with ATexts: one set of texts for the whole answer.</summary>
+    function GetHtmlNotFoundPage(const ATexts: TIAM4DCallbackPageTexts): string; overload;
     /// <summary>
     /// Returns page text configuration.
     /// </summary>
     function GetPageTexts: TIAM4DCallbackPageTexts;
+    /// <summary>
+    /// Replaces the page texts (thread-safe).
+    /// </summary>
+    procedure SetPageTexts(const AValue: TIAM4DCallbackPageTexts);
   public
     /// <summary>
     /// Creates Indy HTTP callback server on specified port and redirect path.
@@ -128,6 +162,22 @@ type
     /// Returns the actual port the server is listening on.
     /// </summary>
     function GetListeningPort: Word;
+{$IFDEF IAM4D_TEST_HOOKS}
+  private
+    class var FTestOnRequest: TProc<string>;
+    class var FTestReadTimeoutMs: Integer;
+    class function GetTestOnRequest: TProc<string>; static;
+    class procedure SetTestOnRequest(const AValue: TProc<string>); static;
+    class function GetTestReadTimeoutMs: Integer; static;
+    class procedure SetTestReadTimeoutMs(AValue: Integer); static;
+  public
+    // Test hooks (IAM4D_TEST_HOOKS only), read by the connection threads: a test may set them while a
+    // server runs
+    // Called with the path of each request while it counts as running
+    class property TestOnRequest: TProc<string> read GetTestOnRequest write SetTestOnRequest;
+    // Read timeout of the connections in ms; 0 keeps CONNECTION_READ_TIMEOUT_MS
+    class property TestReadTimeoutMs: Integer read GetTestReadTimeoutMs write SetTestReadTimeoutMs;
+{$ENDIF}
   end;
 
 implementation
@@ -151,10 +201,53 @@ const
   THREADS_STOP_TIMEOUT_MS = 5000;
   // Poll interval of TerminateAllYarns (Indy's own is 500 ms)
   YARNS_POLL_MS = 5;
+  // Upper bound of each read of a connection; Indy's default waits forever, so a connection that
+  // sends nothing (a browser preconnect, a local process) kept its thread until Stop
+  CONNECTION_READ_TIMEOUT_MS = 15000;
 
 threadvar
   // True on a connection thread answering a request: Stop must not wait for itself
   GServingCallbackRequest: Boolean;
+
+{$IFDEF IAM4D_TEST_HOOKS}
+var
+  // TestOnRequest: a closure copied while another thread replaces it would be released twice
+  GTestHooksLock: TLightweightMREW;
+
+class function TIAM4DIndyHttpCallbackServer.GetTestOnRequest: TProc<string>;
+begin
+  GTestHooksLock.BeginRead;
+  try
+    Result := FTestOnRequest;
+  finally
+    GTestHooksLock.EndRead;
+  end;
+end;
+
+class procedure TIAM4DIndyHttpCallbackServer.SetTestOnRequest(const AValue: TProc<string>);
+var
+  LPrevious: TProc<string>;
+begin
+  GTestHooksLock.BeginWrite;
+  try
+    LPrevious := FTestOnRequest;
+    FTestOnRequest := AValue;
+  finally
+    GTestHooksLock.EndWrite;
+  end;
+  // LPrevious released here, outside the lock
+end;
+
+class function TIAM4DIndyHttpCallbackServer.GetTestReadTimeoutMs: Integer;
+begin
+  Result := TInterlocked.CompareExchange(FTestReadTimeoutMs, 0, 0);
+end;
+
+class procedure TIAM4DIndyHttpCallbackServer.SetTestReadTimeoutMs(AValue: Integer);
+begin
+  TInterlocked.Exchange(FTestReadTimeoutMs, AValue);
+end;
+{$ENDIF}
 
 type
   /// <summary>
@@ -318,34 +411,11 @@ end;
 /// Escapes HTML special characters to prevent XSS attacks.
 /// </summary>
 /// <remarks>
-/// Converts: &amp; &lt; &gt; &quot; &#39;
 /// SECURITY: Must be applied to all user-controlled input before HTML insertion.
 /// </remarks>
 function HTMLEscape(const AText: string): string;
-var
-  I: Integer;
-  LChar: Char;
-  LBuilder: TStringBuilder;
 begin
-  LBuilder := TStringBuilder.Create(Length(AText) * 2);
-  try
-    for I := 1 to Length(AText) do
-    begin
-      LChar := AText[I];
-      case LChar of
-        '&': LBuilder.Append('&amp;');
-        '<': LBuilder.Append('&lt;');
-        '>': LBuilder.Append('&gt;');
-        '"': LBuilder.Append('&quot;');
-        '''': LBuilder.Append('&#39;');
-      else
-        LBuilder.Append(LChar);
-      end;
-    end;
-    Result := LBuilder.ToString;
-  finally
-    LBuilder.Free;
-  end;
+  Result := TIAM4DCallbackPageTexts.EscapeHTML(AText);
 end;
 
 constructor TIAM4DIndyHttpCallbackServer.Create(const APort: Word; const ARedirectPath: string);
@@ -362,6 +432,7 @@ begin
     FRedirectPath := '/' + FRedirectPath;
 
   FStopLock := TObject.Create;
+  FCallbackLock := TObject.Create;
   FServer := TIdHTTPServer.Create(nil);
   // Owned by FServer; kept across Start/Stop
   FServer.Scheduler := TIAM4DCallbackServerScheduler.Create(FServer);
@@ -371,24 +442,55 @@ begin
     IP := '127.0.0.1';
     Port := FPort;
   end;
+  FServer.OnConnect := DoConnect;
   FServer.OnCommandGet := DoCommandGet;
+  FPageTextsLock := TObject.Create;
   FPageTexts := TIAM4DCallbackPageTexts.CreateDefault;
 end;
 
 destructor TIAM4DIndyHttpCallbackServer.Destroy;
 begin
-  Stop;
+  // Create raised before the server (empty RedirectPath): no FStopLock, nothing to stop
+  if Assigned(FServer) then
+    Stop;
   FServer.Free;
   FStopLock.Free;
+  FCallbackLock.Free;
+  FPageTextsLock.Free;
 
   inherited;
 end;
 
+procedure TIAM4DIndyHttpCallbackServer.DoConnect(AContext: TIdContext);
+{$IFDEF IAM4D_TEST_HOOKS}
+var
+  LTestTimeout: Integer;
+{$ENDIF}
+begin
+  // Per read, not per request: Indy has no deadline for a whole request
+  AContext.Connection.IOHandler.ReadTimeout := CONNECTION_READ_TIMEOUT_MS;
+{$IFDEF IAM4D_TEST_HOOKS}
+  LTestTimeout := TestReadTimeoutMs;
+  if LTestTimeout > 0 then
+    AContext.Connection.IOHandler.ReadTimeout := LTestTimeout;
+{$ENDIF}
+end;
+
 procedure TIAM4DIndyHttpCallbackServer.DoCommandGet(AContext: TIdContext; ARequestInfo: TIdHTTPRequestInfo; AResponseInfo: TIdHTTPResponseInfo);
+{$IFDEF IAM4D_TEST_HOOKS}
+var
+  LTestOnRequest: TProc<string>;
+{$ENDIF}
 begin
   TInterlocked.Increment(FActiveRequests);
   GServingCallbackRequest := True;
   try
+{$IFDEF IAM4D_TEST_HOOKS}
+    // A copy: the test may replace it meanwhile
+    LTestOnRequest := TestOnRequest;
+    if Assigned(LTestOnRequest) then
+      LTestOnRequest(ARequestInfo.Document);
+{$ENDIF}
     HandleCommandGet(ARequestInfo, AResponseInfo);
     // After ContentType, which may reset it; the pages declare UTF-8
     AResponseInfo.CharSet := 'utf-8';
@@ -408,13 +510,25 @@ var
   LReceivedState: string;
   LHost: string;
   LCallback: TProc< TIAM4DCallbackResponseType, string >;
+  LTexts: TIAM4DCallbackPageTexts;
 begin
-  LCallback := FCallback;
+  // A copy, called outside the lock
+  TMonitor.Enter(FCallbackLock);
+  try
+    LCallback := FCallback;
+  finally
+    TMonitor.Exit(FCallbackLock);
+  end;
+  LTexts := GetPageTexts;
 
   // Pages with code and state: not cached, not sent as Referer
   AResponseInfo.CacheControl := 'no-store';
   AResponseInfo.CustomHeaders.Values['Referrer-Policy'] := 'no-referrer';
   AResponseInfo.CustomHeaders.Values['X-Content-Type-Options'] := 'nosniff';
+  // The pages have inline styles only: no script, nothing loaded, never in a frame
+  AResponseInfo.CustomHeaders.Values['Content-Security-Policy'] :=
+    'default-src ''none''; style-src ''unsafe-inline''; frame-ancestors ''none''';
+  AResponseInfo.CustomHeaders.Values['X-Frame-Options'] := 'DENY';
 
   // The server listens on 127.0.0.1: another Host is a page of another site (DNS rebinding)
   LHost := ARequestInfo.Host.ToLower;
@@ -455,40 +569,14 @@ begin
       LReceivedCode := ARequestInfo.Params.Values[IAM4D_OAUTH2_PARAM_CODE];
       LReceivedState := ARequestInfo.Params.Values[IAM4D_OAUTH2_PARAM_STATE];
 
-      if (LReceivedCode <> '') and (LReceivedState <> '') then
-      begin
-        if Assigned(LCallback) then
-        begin
-          try
-            LCallback(crtCheckResponseIAM, LFullURL);
-
-            AResponseInfo.ContentType := 'text/html';
-            AResponseInfo.ContentText := GetHtmlAuthSuccessPage;
-            AResponseInfo.ResponseNo := 200;
-          except
-            on E: Exception do
-            begin
-              if Assigned(LCallback) then
-                LCallback(crtOther, E.Message);
-              AResponseInfo.ResponseNo := 400;
-              AResponseInfo.ContentText := GetHtmlAuthErrorPage(HTMLEscape(E.Message));
-              AResponseInfo.ContentType := 'text/html';
-            end;
-          end;
-        end
-        else
-        begin
-          AResponseInfo.ResponseNo := 500;
-          AResponseInfo.ContentText := GetHtmlCallbackHandlerNotSet;
-          AResponseInfo.ContentType := 'text/html';
-          raise EIAM4DServerCallbackException.Create(FPageTexts.CallbackHandlerNotSet)
-        end;
-      end
-      else if ARequestInfo.Params.Values['error'] <> '' then
+      // error first: a response with error and code is an error response (the handler ends the
+      // login with it), never the page of an accepted callback. Same test as
+      // TIAM4DOAuth2CallbackResult.IsError: page and handler agree on what an error response is
+      if ARequestInfo.Params.Values['error'].Trim <> '' then
       begin
         var LErrorCode: string := ARequestInfo.Params.Values['error'];
         var LErrorDesc: string := ARequestInfo.Params.Values['error_description'];
-        var LErrorHtml: string := GetHtmlAuthErrorPage(
+        var LErrorHtml: string := GetHtmlAuthErrorPage(LTexts,
           Format('%s<br><br>%s', [HTMLEscape(LErrorCode), HTMLEscape(LErrorDesc)]));
         // Error response of the authorization server: the handler ends the login with it, or
         // raises when it cannot be trusted (no state of the flow) and the login keeps waiting
@@ -500,7 +588,7 @@ begin
             on E: Exception do
             begin
               LCallback(crtOther, E.Message);
-              LErrorHtml := GetHtmlAuthErrorPage(HTMLEscape(E.Message));
+              LErrorHtml := GetHtmlAuthErrorPage(LTexts, HTMLEscape(E.Message));
             end;
           end;
         end;
@@ -508,29 +596,60 @@ begin
         AResponseInfo.ContentType := 'text/html';
         AResponseInfo.ContentText := LErrorHtml;
       end
+      else if (LReceivedCode <> '') and (LReceivedState <> '') then
+      begin
+        if Assigned(LCallback) then
+        begin
+          try
+            LCallback(crtCheckResponseIAM, LFullURL);
+
+            // Callback accepted: the code is exchanged after this page, whose text does not say
+            // how the login ends (the application does)
+            AResponseInfo.ContentType := 'text/html';
+            AResponseInfo.ContentText := GetHtmlAuthSuccessPage(LTexts);
+            AResponseInfo.ResponseNo := 200;
+          except
+            on E: Exception do
+            begin
+              if Assigned(LCallback) then
+                LCallback(crtOther, E.Message);
+              AResponseInfo.ResponseNo := 400;
+              AResponseInfo.ContentText := GetHtmlAuthErrorPage(LTexts, HTMLEscape(E.Message));
+              AResponseInfo.ContentType := 'text/html';
+            end;
+          end;
+        end
+        else
+        begin
+          AResponseInfo.ResponseNo := 500;
+          AResponseInfo.ContentText := GetHtmlCallbackHandlerNotSet(LTexts);
+          AResponseInfo.ContentType := 'text/html';
+          raise EIAM4DServerCallbackException.Create(LTexts.CallbackHandlerNotSet)
+        end;
+      end
       else
       begin
         if Assigned(LCallback) then
-          LCallback(crtOther, FPageTexts.NotIamCallbackBody);
+          LCallback(crtOther, LTexts.NotIamCallbackBody);
         AResponseInfo.ResponseNo := 200;
-        AResponseInfo.ContentText := GetHtmlNotIAMCallbackPage;
+        AResponseInfo.ContentText := GetHtmlNotIAMCallbackPage(LTexts);
         AResponseInfo.ContentType := 'text/html';
       end;
     end
     else if ARequestInfo.Document = '/' then
     begin
       if Assigned(LCallback) then
-        LCallback(crtOther, FPageTexts.AppListeningBody);
+        LCallback(crtOther, LTexts.AppListeningBody);
       AResponseInfo.ResponseNo := 200;
-      AResponseInfo.ContentText := GetHtmlAppListeningPage;
+      AResponseInfo.ContentText := GetHtmlAppListeningPage(LTexts);
       AResponseInfo.ContentType := 'text/html';
     end
     else
     begin
       if Assigned(LCallback) then
-        LCallback(crtOther, FPageTexts.NotFoundBody);
+        LCallback(crtOther, LTexts.NotFoundBody);
       AResponseInfo.ResponseNo := 404;
-      AResponseInfo.ContentText := GetHtmlNotFoundPage;
+      AResponseInfo.ContentText := GetHtmlNotFoundPage(LTexts);
       AResponseInfo.ContentType := 'text/html';
     end;
   end;
@@ -538,25 +657,41 @@ end;
 
 function TIAM4DIndyHttpCallbackServer.GetHtmlAppListeningPage: string;
 begin
-  Result := '<html><body><h1>' + FPageTexts.AppListeningHeading + '</h1>' +
-    '<p>' + FPageTexts.AppListeningBody + '</p></body></html>';
+  Result := GetHtmlAppListeningPage(GetPageTexts);
+end;
+
+function TIAM4DIndyHttpCallbackServer.GetHtmlAppListeningPage(const ATexts: TIAM4DCallbackPageTexts): string;
+begin
+  Result := '<html><body><h1>' + ATexts.AppListeningHeading + '</h1>' +
+    '<p>' + ATexts.AppListeningBody + '</p></body></html>';
 end;
 
 function TIAM4DIndyHttpCallbackServer.GetHtmlAuthErrorPage(const AErrorMessage: string): string;
 begin
+  Result := GetHtmlAuthErrorPage(GetPageTexts, AErrorMessage);
+end;
+
+function TIAM4DIndyHttpCallbackServer.GetHtmlAuthErrorPage(const ATexts: TIAM4DCallbackPageTexts;
+  const AErrorMessage: string): string;
+begin
   Result := GetHtmlBasePage(
-    FPageTexts.PageTitleAuthError,
-    FPageTexts.AuthErrorHeading,
-    FPageTexts.AuthErrorBodyPrefix + AErrorMessage,
+    ATexts.PageTitleAuthError,
+    ATexts.AuthErrorHeading,
+    ATexts.AuthErrorBodyPrefix + AErrorMessage,
     'color: #D32F2F;');
 end;
 
 function TIAM4DIndyHttpCallbackServer.GetHtmlAuthSuccessPage: string;
 begin
+  Result := GetHtmlAuthSuccessPage(GetPageTexts);
+end;
+
+function TIAM4DIndyHttpCallbackServer.GetHtmlAuthSuccessPage(const ATexts: TIAM4DCallbackPageTexts): string;
+begin
   Result := GetHtmlBasePage(
-    FPageTexts.PageTitleIamCallback,
-    FPageTexts.AuthSuccessHeading,
-    FPageTexts.AuthSuccessBody);
+    ATexts.PageTitleIamCallback,
+    ATexts.AuthSuccessHeading,
+    ATexts.AuthSuccessBody);
 end;
 
 function TIAM4DIndyHttpCallbackServer.GetHtmlBasePage(const ATitle, AHeading, ABody, AHeadingStyle: string): string;
@@ -590,34 +725,64 @@ end;
 
 function TIAM4DIndyHttpCallbackServer.GetHtmlCallbackHandlerNotSet: string;
 begin
+  Result := GetHtmlCallbackHandlerNotSet(GetPageTexts);
+end;
+
+function TIAM4DIndyHttpCallbackServer.GetHtmlCallbackHandlerNotSet(const ATexts: TIAM4DCallbackPageTexts): string;
+begin
   Result := GetHtmlBasePage(
-    FPageTexts.PageTitleError,
-    FPageTexts.PageTitleError,
-    FPageTexts.CallbackHandlerNotSet,
+    ATexts.PageTitleError,
+    ATexts.PageTitleError,
+    ATexts.CallbackHandlerNotSet,
     'color: #D32F2F;');
 end;
 
 function TIAM4DIndyHttpCallbackServer.GetHtmlNotFoundPage: string;
 begin
+  Result := GetHtmlNotFoundPage(GetPageTexts);
+end;
+
+function TIAM4DIndyHttpCallbackServer.GetHtmlNotFoundPage(const ATexts: TIAM4DCallbackPageTexts): string;
+begin
   Result := GetHtmlBasePage(
-    FPageTexts.PageTitleNotFound,
-    FPageTexts.PageTitleNotFound,
-    FPageTexts.NotFoundBody,
+    ATexts.PageTitleNotFound,
+    ATexts.PageTitleNotFound,
+    ATexts.NotFoundBody,
     'color: #D32F2F;');
 end;
 
 function TIAM4DIndyHttpCallbackServer.GetHtmlNotIAMCallbackPage: string;
 begin
+  Result := GetHtmlNotIAMCallbackPage(GetPageTexts);
+end;
+
+function TIAM4DIndyHttpCallbackServer.GetHtmlNotIAMCallbackPage(const ATexts: TIAM4DCallbackPageTexts): string;
+begin
   Result := GetHtmlBasePage(
-    FPageTexts.PageTitleAuthEndpoint,
-    FPageTexts.NotIamCallbackHeading,
-    FPageTexts.NotIamCallbackBody,
+    ATexts.PageTitleAuthEndpoint,
+    ATexts.NotIamCallbackHeading,
+    ATexts.NotIamCallbackBody,
     'color: #D32F2F;');
 end;
 
 function TIAM4DIndyHttpCallbackServer.GetPageTexts: TIAM4DCallbackPageTexts;
 begin
-  Result := FPageTexts;
+  TMonitor.Enter(FPageTextsLock);
+  try
+    Result := FPageTexts;
+  finally
+    TMonitor.Exit(FPageTextsLock);
+  end;
+end;
+
+procedure TIAM4DIndyHttpCallbackServer.SetPageTexts(const AValue: TIAM4DCallbackPageTexts);
+begin
+  TMonitor.Enter(FPageTextsLock);
+  try
+    FPageTexts := AValue;
+  finally
+    TMonitor.Exit(FPageTextsLock);
+  end;
 end;
 
 function TIAM4DIndyHttpCallbackServer.IsRunning: Boolean;
@@ -625,15 +790,43 @@ begin
   Result := FServer.Active;
 end;
 
+procedure TIAM4DIndyHttpCallbackServer.SetCallback(const AValue: TProc< TIAM4DCallbackResponseType, string >);
+var
+  LReplaced: TProc< TIAM4DCallbackResponseType, string >;
+begin
+  TMonitor.Enter(FCallbackLock);
+  try
+    LReplaced := FCallback;
+    FCallback := AValue;
+  finally
+    TMonitor.Exit(FCallbackLock);
+  end;
+  // Released outside the lock: it may hold objects of its owner
+  LReplaced := nil;
+end;
+
 procedure TIAM4DIndyHttpCallbackServer.SetCallbackHandler(const Handler: TProc< TIAM4DCallbackResponseType, string >);
 begin
-  FCallback := Handler;
+  // After a stop in progress: its end clears the callback
+  TMonitor.Enter(FStopLock);
+  try
+    SetCallback(Handler);
+  finally
+    TMonitor.Exit(FStopLock);
+  end;
 end;
 
 procedure TIAM4DIndyHttpCallbackServer.Start;
 begin
-  if not FServer.Active then
-    FServer.Active := True;
+  // After a stop in progress: Active := True while it waits for the connection threads would be
+  // undone by its end
+  TMonitor.Enter(FStopLock);
+  try
+    if not FServer.Active then
+      FServer.Active := True;
+  finally
+    TMonitor.Exit(FStopLock);
+  end;
 end;
 
 procedure TIAM4DIndyHttpCallbackServer.Stop;
@@ -673,7 +866,9 @@ begin
     (FServer.Scheduler as TIAM4DCallbackServerScheduler).WaitForThreads(THREADS_STOP_TIMEOUT_MS);
   end;
 
-  FCallback := nil;
+  // Active := False returns after TerminateAllYarns, which waits for every thread to leave Run (yarns
+  // are freed in TIdThread.Cleanup); written under FCallbackLock all the same, as every write
+  SetCallback(nil);
 end;
 
 function TIAM4DIndyHttpCallbackServer.GetListeningPort: Word;

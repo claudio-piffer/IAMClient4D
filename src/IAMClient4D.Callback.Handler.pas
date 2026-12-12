@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Callback.Handler.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -74,8 +74,14 @@ type
     procedure CheckResponseIssuer(const AIss: string);
 
     /// <summary>
-    /// Clears all context fields
+    /// Clears all context fields, wiping state, nonce and the PKCE pair
     /// </summary>
+    /// <remarks>
+    /// A copy of a context shares its strings. A string still held by another copy is only
+    /// released, and the last copy cleared wipes it, also when copies are cleared on several threads
+    /// (SecureZeroString serializes the wipes): the library clears every copy it holds. Copies the
+    /// application takes (OAuthContext) are its own to clear.
+    /// </remarks>
     procedure Clear;
     /// <summary>
     /// Checks if all required fields are set
@@ -129,16 +135,6 @@ type
     /// </summary>
     function GetOAuthContext: TIAM4DOAuthContext;
 
-    /// <summary>
-    /// Sets callback for successful authorization
-    /// </summary>
-    procedure SetOnAuthorizationComplete(const ACallback: TProc<TIAM4DTokens>);
-
-    /// <summary>
-    /// Sets callback for authorization errors
-    /// </summary>
-    procedure SetOnAuthorizationError(const ACallback: TProc<Exception>);
-
     property RedirectURI: string read GetRedirectURI;
     property CallbackMode: TIAM4DCallbackMode read GetCallbackMode;
     property OAuthContext: TIAM4DOAuthContext read GetOAuthContext write SetOAuthContext;
@@ -149,21 +145,36 @@ type
   /// </summary>
   /// <remarks>
   /// Template Method pattern: Subclasses implement DoStart, DoStop, DoIsListening, DoGetRedirectURI.
-  /// Provides OAuth context management and callback notifications.
-  /// Thread-safety: the OAuth context and the notification callbacks are guarded by a lock (the
-  /// callback arrives on a server or task thread); Start, Stop and the subclass state are not.
-  /// Callback exceptions: Exceptions in OnAuthorizationComplete/OnAuthorizationError are silently caught.
+  /// Provides OAuth context management.
+  /// Thread-safety: the OAuth context and the callbacks of the redirect handlers are guarded by a lock
+  /// (the callback arrives on a server or task thread). Start and Stop run one at a time; they wait for
+  /// each other, so they must not be called on a thread of the transport (the callback runs in a task).
+  /// The other subclass state is not guarded.
   /// </remarks>
   TIAM4DCallbackHandlerBase = class abstract(TInterfacedObject, IIAM4DCallbackHandler)
   private
     FCallbackMode: TIAM4DCallbackMode;
-    // Guards FOAuthContext and the two callbacks: a record of strings or a closure read while
-    // another thread replaces it is torn
+    // Guards FOAuthContext and the callbacks of the subclasses: a record of strings or a closure read
+    // while another thread replaces it is torn. A leaf: nothing is taken under it
     FStateLock: TObject;
     FOAuthContext: TIAM4DOAuthContext;
-    FOnAuthorizationComplete: TProc<TIAM4DTokens>;
-    FOnAuthorizationError: TProc<Exception>;
+    // Start, Stop and StopIfFlow one at a time: a stop and a start of another flow never overlap.
+    // Taken before FStateLock, never by a thread of the transport
+    FLifecycleLock: TObject;
   protected
+    /// <summary>
+    /// Stops the handler only while its context is still the one of the flow of AState: a flow
+    /// started meanwhile (its context is set before its Start) keeps it listening.
+    /// </summary>
+    procedure StopIfFlow(const AState: string);
+
+    /// <summary>
+    /// The current context. When it is the one of the flow of AState (valid, same state) it is also
+    /// cleared, in the same lock: the context of a flow set meanwhile is never cleared, and the same
+    /// state twice gets a valid context once.
+    /// </summary>
+    function TakeOAuthContext(const AState: string): TIAM4DOAuthContext;
+
     /// <summary>
     /// Starts handler (must be implemented by subclass)
     /// </summary>
@@ -184,16 +195,6 @@ type
     /// </summary>
     function DoGetRedirectURI: string; virtual; abstract;
 
-    /// <summary>
-    /// Notifies successful authorization
-    /// </summary>
-    procedure NotifyAuthorizationComplete(const ATokens: TIAM4DTokens);
-
-    /// <summary>
-    /// Notifies authorization error
-    /// </summary>
-    procedure NotifyAuthorizationError(const AException: Exception);
-
     property CallbackModeInternal: TIAM4DCallbackMode read FCallbackMode;
   public
     /// <summary>
@@ -210,8 +211,12 @@ type
     function GetCallbackMode: TIAM4DCallbackMode;
     procedure SetOAuthContext(const AContext: TIAM4DOAuthContext);
     function GetOAuthContext: TIAM4DOAuthContext;
-    procedure SetOnAuthorizationComplete(const ACallback: TProc<TIAM4DTokens>);
-    procedure SetOnAuthorizationError(const ACallback: TProc<Exception>);
+
+    /// <summary>
+    /// Sets AContext only while the current context is valid and of the flow of AState, in one lock:
+    /// a context taken or replaced meanwhile is not brought back. True when set.
+    /// </summary>
+    function ReplaceOAuthContext(const AState: string; const AContext: TIAM4DOAuthContext): Boolean;
   end;
 
   /// <summary>
@@ -242,7 +247,7 @@ type
 
     /// <summary>
     /// Processes a callback accepted by CheckCallbackCanEndFlow in a task: OnCodeReceived with the code,
-    /// otherwise the handler is stopped and OnError and the authorization error are notified.
+    /// otherwise the handler is stopped (unless another flow started meanwhile) and OnError is called.
     /// </summary>
     procedure DispatchCallback(const AURL: string);
   public
@@ -263,6 +268,7 @@ type
 implementation
 
 uses
+  Async.Core,
   IAMClient4D.Common.SecureMemory,
   IAMClient4D.Common.OAuth2URLParser;
 
@@ -270,10 +276,10 @@ uses
 
 procedure TIAM4DOAuthContext.Clear;
 begin
-  FState := '';
-  FNonce := '';
-  FPKCEVerifier := '';
-  FPKCEChallenge := '';
+  SecureZeroString(FState);
+  SecureZeroString(FNonce);
+  SecureZeroString(FPKCEVerifier);
+  SecureZeroString(FPKCEChallenge);
   FRedirectURI := '';
   FMaxAge := IAM4D_MAX_AGE_NONE;
   FAuthRequestTime := 0;
@@ -311,27 +317,60 @@ constructor TIAM4DCallbackHandlerBase.Create(const ACallbackMode: TIAM4DCallback
 begin
   inherited Create;
   FStateLock := TObject.Create;
+  FLifecycleLock := TObject.Create;
   FCallbackMode := ACallbackMode;
   FOAuthContext.Clear;
 end;
 
 destructor TIAM4DCallbackHandlerBase.Destroy;
 begin
+  FOAuthContext.Clear;
+  FLifecycleLock.Free;
   FStateLock.Free;
   inherited;
 end;
 
 procedure TIAM4DCallbackHandlerBase.Start;
 begin
-  if not GetOAuthContext.IsValid then
-    raise EIAM4DCallbackHandlerException.Create('OAuth context not set. Call SetOAuthContext before Start.');
+  TMonitor.Enter(FLifecycleLock);
+  try
+    if not GetOAuthContext.IsValid then
+      raise EIAM4DCallbackHandlerException.Create('OAuth context not set. Call SetOAuthContext before Start.');
 
-  DoStart;
+    DoStart;
+  finally
+    TMonitor.Exit(FLifecycleLock);
+  end;
 end;
 
 procedure TIAM4DCallbackHandlerBase.Stop;
 begin
-  DoStop;
+  TMonitor.Enter(FLifecycleLock);
+  try
+    DoStop;
+  finally
+    TMonitor.Exit(FLifecycleLock);
+  end;
+end;
+
+procedure TIAM4DCallbackHandlerBase.StopIfFlow(const AState: string);
+var
+  LContext: TIAM4DOAuthContext;
+  LOfFlow: Boolean;
+begin
+  TMonitor.Enter(FLifecycleLock);
+  try
+    LContext := GetOAuthContext;
+    try
+      LOfFlow := LContext.IsValid and (AState <> '') and SecureStringEquals(AState, LContext.State);
+    finally
+      LContext.Clear;
+    end;
+    if LOfFlow then
+      DoStop;
+  finally
+    TMonitor.Exit(FLifecycleLock);
+  end;
 end;
 
 function TIAM4DCallbackHandlerBase.IsListening: Boolean;
@@ -353,6 +392,8 @@ procedure TIAM4DCallbackHandlerBase.SetOAuthContext(const AContext: TIAM4DOAuthC
 begin
   TMonitor.Enter(FStateLock);
   try
+    // The context replaced is wiped (its last copy, or released)
+    FOAuthContext.Clear;
     FOAuthContext := AContext;
   finally
     TMonitor.Exit(FStateLock);
@@ -369,68 +410,31 @@ begin
   end;
 end;
 
-procedure TIAM4DCallbackHandlerBase.SetOnAuthorizationComplete(const ACallback: TProc<TIAM4DTokens>);
+function TIAM4DCallbackHandlerBase.TakeOAuthContext(const AState: string): TIAM4DOAuthContext;
 begin
   TMonitor.Enter(FStateLock);
   try
-    FOnAuthorizationComplete := ACallback;
+    Result := FOAuthContext;
+    if Result.IsValid and (AState <> '') and SecureStringEquals(AState, Result.State) then
+      FOAuthContext.Clear;
   finally
     TMonitor.Exit(FStateLock);
   end;
 end;
 
-procedure TIAM4DCallbackHandlerBase.SetOnAuthorizationError(const ACallback: TProc<Exception>);
+function TIAM4DCallbackHandlerBase.ReplaceOAuthContext(const AState: string;
+  const AContext: TIAM4DOAuthContext): Boolean;
 begin
   TMonitor.Enter(FStateLock);
   try
-    FOnAuthorizationError := ACallback;
-  finally
-    TMonitor.Exit(FStateLock);
-  end;
-end;
-
-procedure TIAM4DCallbackHandlerBase.NotifyAuthorizationComplete(const ATokens: TIAM4DTokens);
-var
-  LCallback: TProc<TIAM4DTokens>;
-begin
-  // Called outside the lock: the callback may set a new context
-  TMonitor.Enter(FStateLock);
-  try
-    LCallback := FOnAuthorizationComplete;
-  finally
-    TMonitor.Exit(FStateLock);
-  end;
-  if Assigned(LCallback) then
-  begin
-    try
-      LCallback(ATokens);
-    except
-      // Callback exceptions are intentionally caught to prevent
-      // authorization flow disruption. The OAuth flow must complete
-      // regardless of callback handler errors.
+    Result := FOAuthContext.IsValid and (AState <> '') and SecureStringEquals(AState, FOAuthContext.State);
+    if Result then
+    begin
+      FOAuthContext.Clear;
+      FOAuthContext := AContext;
     end;
-  end;
-end;
-
-procedure TIAM4DCallbackHandlerBase.NotifyAuthorizationError(const AException: Exception);
-var
-  LCallback: TProc<Exception>;
-begin
-  TMonitor.Enter(FStateLock);
-  try
-    LCallback := FOnAuthorizationError;
   finally
     TMonitor.Exit(FStateLock);
-  end;
-  if Assigned(LCallback) then
-  begin
-    try
-      LCallback(AException);
-    except
-      // Callback exceptions are intentionally caught to prevent
-      // authorization flow disruption. The OAuth flow must complete
-      // regardless of callback handler errors.
-    end;
   end;
 end;
 
@@ -455,11 +459,14 @@ begin
     TMonitor.Exit(FStateLock);
   end;
   if not IsCallbackOfFlow(AURL, LContext) then
+  begin
+    LContext.Clear;
     Exit;
+  end;
 
   // The owner may release the handler while the task runs (the transport is stopped first)
   LKeepAlive := Self;
-  TTask.Run(
+  TAsyncCore.RunTask(
     procedure
     begin
       try
@@ -471,7 +478,8 @@ begin
         except
           on E: Exception do
           begin
-            DoStop;
+            // Not the server of a flow started since this callback was accepted
+            StopIfFlow(LContext.State);
 
             try
               if Assigned(LOnError) then
@@ -481,11 +489,11 @@ begin
               // authorization flow disruption. The OAuth flow must complete
               // regardless of callback handler errors.
             end;
-
-            NotifyAuthorizationError(E);
           end;
         end;
       finally
+        // The copy of the context taken for this callback
+        LContext.Clear;
         // May be the last reference: the handler is freed here
         LKeepAlive := nil;
       end;
@@ -576,7 +584,7 @@ end;
 
 procedure TIAM4DRedirectCallbackHandlerBase.SetOnCodeReceived(const ACallback: TProc<string, string, string>);
 begin
-  // Under the lock, as the other callbacks: DispatchCallback takes them with the context
+  // Under the lock, as OnError: DispatchCallback takes them with the context
   TMonitor.Enter(FStateLock);
   try
     FOnCodeReceived := ACallback;

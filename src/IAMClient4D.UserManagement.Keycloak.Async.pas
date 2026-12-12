@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.UserManagement.Keycloak.Async.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -80,8 +80,15 @@ type
     FSyncManager: IIAM4DUserManager;
   public
     constructor Create(const ASyncManager: IIAM4DUserManager); overload;
-    constructor Create(const AClient: IIAM4DClient; const ABaseURL: string = ''; const ARealm: string = ''); overload;
-    constructor Create(const AAccessToken: string; const ABaseURL: string; const ARealm: string); overload;
+    /// <summary>As TIAM4DKeycloakUserManager.Create(AClient, ...)</summary>
+    constructor Create(const AClient: IIAM4DClient; const ABaseURL: string = ''; const ARealm: string = '';
+      AAllowInsecureHTTP: Boolean = False); overload;
+    /// <summary>
+    /// Static token, default HTTP configuration. AAllowInsecureHTTP: test environments only, a base URL
+    /// in plain HTTP to a host other than the loopback (the admin token travels in clear text)
+    /// </summary>
+    constructor Create(const AAccessToken: string; const ABaseURL: string; const ARealm: string;
+      AAllowInsecureHTTP: Boolean = False); overload;
 
     // ========================================================================
     // User CRUD Operations
@@ -137,6 +144,7 @@ type
     function GetUserSessionsAsync(const AUserID: string): IAsyncPromise<TArray<TIAM4DUserSession>>;
     function GetUserSessionCountAsync(const AUserID: string): IAsyncPromise<Integer>;
     function RevokeUserSessionAsync(const AUserID: string; const ASessionID: string): IAsyncVoidPromise;
+    function RevokeUserConsentAsync(const AUserID: string; const AClientID: string): IAsyncVoidPromise;
 
     // ========================================================================
     // Federated Identity Management
@@ -205,14 +213,17 @@ begin
   FSyncManager := ASyncManager;
 end;
 
-constructor TIAM4DKeycloakUserManagerAsync.Create(const AClient: IIAM4DClient; const ABaseURL: string; const ARealm: string);
+constructor TIAM4DKeycloakUserManagerAsync.Create(const AClient: IIAM4DClient; const ABaseURL: string; const ARealm: string;
+  AAllowInsecureHTTP: Boolean);
 begin
-  Create(TIAM4DKeycloakUserManager.Create(AClient, ABaseURL, ARealm) as IIAM4DUserManager);
+  Create(TIAM4DKeycloakUserManager.Create(AClient, ABaseURL, ARealm, AAllowInsecureHTTP) as IIAM4DUserManager);
 end;
 
-constructor TIAM4DKeycloakUserManagerAsync.Create(const AAccessToken: string; const ABaseURL: string; const ARealm: string);
+constructor TIAM4DKeycloakUserManagerAsync.Create(const AAccessToken: string; const ABaseURL: string; const ARealm: string;
+  AAllowInsecureHTTP: Boolean);
 begin
-  Create(TIAM4DKeycloakUserManager.Create(AAccessToken, ABaseURL, ARealm) as IIAM4DUserManager);
+  Create(TIAM4DKeycloakUserManager.Create(AAccessToken, ABaseURL, ARealm, TIAM4DHTTPClientConfig.Default,
+    AAllowInsecureHTTP) as IIAM4DUserManager);
 end;
 
 // ============================================================================
@@ -598,6 +609,16 @@ begin
     procedure(const AOperation: IAsyncOperation)
     begin
       LSyncManager.RevokeUserSession(AUserID, ASessionID);
+    end);
+end;
+
+function TIAM4DKeycloakUserManagerAsync.RevokeUserConsentAsync(const AUserID: string; const AClientID: string): IAsyncVoidPromise;
+begin
+  var LSyncManager := FSyncManager;
+  Result := TAsyncCore.New(
+    procedure(const AOperation: IAsyncOperation)
+    begin
+      LSyncManager.RevokeUserConsent(AUserID, AClientID);
     end);
 end;
 

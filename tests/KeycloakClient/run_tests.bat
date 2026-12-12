@@ -25,6 +25,9 @@ if /i "%TEST_PLATFORM%"=="Linux64" goto :linux
 
 call "%RUN_CHECKED%" "%TEST_BIN%\IAM4DKeycloakClientTest.exe"
 if errorlevel 1 set TEST_FAILED=1
+rem Gates that do not close at the finalization (test hook): the managed globals stay allocated
+call "%RUN_CHECKED%" "%TEST_BIN%\IAM4DKeycloakClientTest.exe" --gate-kept
+if errorlevel 1 set TEST_FAILED=1
 goto :summary
 
 :linux
@@ -34,8 +37,11 @@ if errorlevel 1 (
   exit /b 0
 )
 pushd "%TEST_BIN%"
+rem wsl.exe returns -1 when it cannot start the test: "if errorlevel 1" alone would miss it
 wsl.exe -- ./IAM4DKeycloakClientTest
-if errorlevel 1 set TEST_FAILED=1
+if errorlevel 1 (set TEST_FAILED=1) else if not errorlevel 0 set TEST_FAILED=1
+wsl.exe -- ./IAM4DKeycloakClientTest --gate-kept
+if errorlevel 1 (set TEST_FAILED=1) else if not errorlevel 0 set TEST_FAILED=1
 popd
 
 :summary

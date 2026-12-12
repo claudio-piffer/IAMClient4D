@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Callback.Handler.AppRedirect.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -102,6 +102,7 @@ implementation
 uses
   System.SyncObjs,
   System.Generics.Collections,
+  IAMClient4D.Common.UnitGate,
   IAMClient4D.Exceptions;
 
 var
@@ -109,6 +110,8 @@ var
   // by its owner, which removes it, so none is freed while HandleURL uses it
   GRegistryLock: TCriticalSection;
   GWaiting: TList<IIAM4DCallbackHandler>;
+  // Gate of the two globals above, open from the initialization to the finalization
+  GGate: TIAM4DUnitGate;
 
 function IndexOfWaiting(const AHandler: TObject): Integer;
 var
@@ -243,36 +246,60 @@ end;
 
 procedure TIAM4DAppRedirectCallbackHandler.DoStart;
 begin
-  GRegistryLock.Enter;
+  // After the finalization: no registry, no redirect could be delivered
+  if not GGate.Enter then
+    raise EIAM4DCallbackHandlerException.Create('The app redirect registry is finalized: the program is ending.');
   try
-    if IndexOfWaiting(Self) < 0 then
-      GWaiting.Add(Self as IIAM4DCallbackHandler);
+    GRegistryLock.Enter;
+    try
+      if IndexOfWaiting(Self) < 0 then
+        GWaiting.Add(Self as IIAM4DCallbackHandler);
+    finally
+      GRegistryLock.Leave;
+    end;
   finally
-    GRegistryLock.Leave;
+    GGate.Leave;
   end;
 end;
 
 procedure TIAM4DAppRedirectCallbackHandler.DoStop;
 var
   LIndex: Integer;
+  LRemoved: IIAM4DCallbackHandler; // released after the gate
 begin
-  GRegistryLock.Enter;
+  // After the finalization (a client freed later): the registry is gone already
+  if not GGate.Enter then
+    Exit;
   try
-    LIndex := IndexOfWaiting(Self);
-    if LIndex >= 0 then
-      GWaiting.Delete(LIndex);
+    GRegistryLock.Enter;
+    try
+      LIndex := IndexOfWaiting(Self);
+      if LIndex >= 0 then
+      begin
+        LRemoved := GWaiting[LIndex];
+        GWaiting.Delete(LIndex);
+      end;
+    finally
+      GRegistryLock.Leave;
+    end;
   finally
-    GRegistryLock.Leave;
+    GGate.Leave;
   end;
 end;
 
 function TIAM4DAppRedirectCallbackHandler.DoIsListening: Boolean;
 begin
-  GRegistryLock.Enter;
+  if not GGate.Enter then
+    Exit(False);
   try
-    Result := IndexOfWaiting(Self) >= 0;
+    GRegistryLock.Enter;
+    try
+      Result := IndexOfWaiting(Self) >= 0;
+    finally
+      GRegistryLock.Leave;
+    end;
   finally
-    GRegistryLock.Leave;
+    GGate.Leave;
   end;
 end;
 
@@ -289,19 +316,25 @@ var
   I: Integer;
 begin
   LClaimed := nil;
+  if not GGate.Enter then
+    Exit(False);
 
   // The handler leaves the registry here: a redirect is taken once, and the reference keeps it alive
-  GRegistryLock.Enter;
   try
-    for I := 0 to GWaiting.Count - 1 do
-      if (GWaiting[I] as TIAM4DAppRedirectCallbackHandler).Accepts(AURL) then
-      begin
-        LClaimed := GWaiting[I];
-        GWaiting.Delete(I);
-        Break;
-      end;
+    GRegistryLock.Enter;
+    try
+      for I := 0 to GWaiting.Count - 1 do
+        if (GWaiting[I] as TIAM4DAppRedirectCallbackHandler).Accepts(AURL) then
+        begin
+          LClaimed := GWaiting[I];
+          GWaiting.Delete(I);
+          Break;
+        end;
+    finally
+      GRegistryLock.Leave;
+    end;
   finally
-    GRegistryLock.Leave;
+    GGate.Leave;
   end;
 
   Result := Assigned(LClaimed);
@@ -311,20 +344,31 @@ end;
 
 class function TIAM4DAppRedirect.IsWaiting: Boolean;
 begin
-  GRegistryLock.Enter;
+  if not GGate.Enter then
+    Exit(False);
   try
-    Result := GWaiting.Count > 0;
+    GRegistryLock.Enter;
+    try
+      Result := GWaiting.Count > 0;
+    finally
+      GRegistryLock.Leave;
+    end;
   finally
-    GRegistryLock.Leave;
+    GGate.Leave;
   end;
 end;
 
 initialization
   GRegistryLock := TCriticalSection.Create;
   GWaiting := TList<IIAM4DCallbackHandler>.Create;
+  GGate.Open;
 
 finalization
-  FreeAndNil(GWaiting);
-  FreeAndNil(GRegistryLock);
+  // A thread that comes later finds the gate closed; one that does not leave it keeps the globals
+  if GGate.Close then
+  begin
+    FreeAndNil(GWaiting);
+    FreeAndNil(GRegistryLock);
+  end;
 
 end.

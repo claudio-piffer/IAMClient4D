@@ -5,7 +5,8 @@ unit IdentityBrokering.Common;
 interface
 
 uses
-  IAMClient4D.IdentityProvider.Core;
+  IAMClient4D.IdentityProvider.Core,
+  IAMClient4D.User;
 
 const
   // CIE simulator of the sample environment (Docker/, profile brokering) as Keycloak reaches it
@@ -17,6 +18,12 @@ function FormatJSON(const AText: string): string;
 
 /// <summary>Payload of a JWT as formatted JSON. Display only: it is decoded, not verified.</summary>
 function DecodeJWTPayload(const AToken: string): string;
+
+/// <summary>
+/// The user of the session as text lines: the standard claims it has, then the custom ones
+/// (e.g. fiscal_code when a Keycloak mapper adds it to the ID token or to UserInfo).
+/// </summary>
+function UserLines(const AUser: IIAM4DUser): TArray<string>;
 
 /// <summary>
 /// True when the access token has the realm-management role view-identity-providers or
@@ -71,6 +78,33 @@ begin
   while LPayload.Length mod 4 <> 0 do
     LPayload := LPayload + '=';
   Result := TEncoding.UTF8.GetString(TNetEncoding.Base64.DecodeStringToBytes(LPayload));
+end;
+
+function UserLines(const AUser: IIAM4DUser): TArray<string>;
+const
+  CSources: array[TIAM4DUserSource] of string = ('ID token', 'UserInfo', 'access token');
+
+  procedure Add(var ALines: TArray<string>; const ALabel: string; const AValue: TIAM4DOptional<string>);
+  begin
+    if AValue.HasValue then
+      ALines := ALines + [Format('%-10s %s', [ALabel + ':', AValue.Value])];
+  end;
+
+var
+  LName: string;
+begin
+  Result := ['=== User (' + CSources[AUser.Source] + ') ==='];
+  Add(Result, 'Username', AUser.Username);
+  Add(Result, 'Name', AUser.FullName);
+  Add(Result, 'Email', AUser.Email);
+  Add(Result, 'Locale', AUser.Locale);
+  Add(Result, 'Phone', AUser.PhoneNumber);
+  Result := Result + [Format('%-10s %s', ['Sub:', AUser.Sub]), Format('%-10s %s', ['Issuer:', AUser.Issuer])];
+  if Length(AUser.Roles) > 0 then
+    Result := Result + [Format('%-10s %s', ['Roles:', string.Join(', ', AUser.Roles)])];
+  for LName in AUser.AttributeNames do
+    Result := Result + [Format('%-10s %s = %s', ['Attribute:', LName, AUser.Attributes[LName]])];
+  Result := Result + [''];
 end;
 
 // Display only: the payload is decoded, not verified

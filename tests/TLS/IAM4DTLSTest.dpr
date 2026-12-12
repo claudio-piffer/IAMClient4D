@@ -27,10 +27,15 @@ uses
   IdContext,
   IdCustomHTTPServer,
   IdHTTPServer,
+  IdThread,
   TaurusTLS,
   TaurusTLSLoader,
+  System.JSON,
   IAMClient4D.Core,
+  IAMClient4D.Config.Builder,
   IAMClient4D.Common.Security,
+  IAMClient4D.Security.Core,
+  IAMClient4D.Security.JWT.JWKS,
   IAMClient4D.Exceptions;
 
 const
@@ -117,8 +122,17 @@ procedure TTLSServer.CommandGet(AContext: TIdContext; ARequestInfo: TIdHTTPReque
   AResponseInfo: TIdHTTPResponseInfo);
 begin
   AResponseInfo.ResponseNo := 200;
-  AResponseInfo.ContentType := 'text/plain';
-  AResponseInfo.ContentText := 'tls ok';
+  // A key set for the JWKS provider checks: a fetch the certificate allowed succeeds
+  if ARequestInfo.Document = '/certs' then
+  begin
+    AResponseInfo.ContentType := 'application/json';
+    AResponseInfo.ContentText := '{"keys":[]}';
+  end
+  else
+  begin
+    AResponseInfo.ContentType := 'text/plain';
+    AResponseInfo.ContentText := 'tls ok';
+  end;
 end;
 
 { TValidationLog }
@@ -185,6 +199,7 @@ var
   LValidator: IIAM4DSSLCertificateValidator;
   LLog: TValidationLog;
   LHelper: TIAM4DHTTPClientSSLHelper;
+  LBuilder: IIAM4DClientConfigBuilder;
   LConfig: TIAM4DClientConfig;
   LClient: THTTPClient;
   LResponse: IHTTPResponse;
@@ -200,7 +215,13 @@ begin
     LValidatorObj.OnCertificateValidation := LLog.CertificateValidation;
     LHelper := TIAM4DHTTPClientSSLHelper.Create(LValidator);
     try
-      LConfig := TIAM4DClientConfig.Create(LURL, 'test', 'tls-test', gtAuthorizationCode, nil, '', AMode, 5000, 10000);
+      LBuilder := TIAM4DClientConfigBuilder.New
+        .ForAuthorizationCode(LURL, 'test', 'tls-test')
+        .WithConnectionTimeout(5000)
+        .WithResponseTimeout(10000);
+      if AMode = svmAllowSelfSigned then
+        LBuilder.WithAllowSelfSignedSSL;
+      LConfig := LBuilder.Config;
       LClient := TIAM4DHTTPClientFactory.CreateHTTPClient(LConfig, LHelper);
       try
         try
@@ -275,6 +296,182 @@ begin
     '..' + PathDelim + 'TLS' + PathDelim + 'certs'));
 end;
 
+{$IFNDEF LINUX}
+/// <summary>
+/// A JWKS provider in svmStrict on a validator without pins calls the platform only. Pins added to
+/// the validator afterwards (a validator shared with the caller) apply to its next fetch: the
+/// validator is called, which its event shows
+/// </summary>
+procedure CheckPinsAddedLater;
+const
+  ISSUER = 'https://127.0.0.1:18943';
+var
+  LValidatorObj: TIAM4DSSLCertificateValidator;
+  LValidator: IIAM4DSSLCertificateValidator;
+  LLog: TValidationLog;
+  LJWKS: IIAM4DJWKSProvider;
+  LBefore: string;
+
+  procedure Fetch;
+  begin
+    try
+      LJWKS.GetPublicKey(ISSUER, 'any').Free;
+    except
+      // Refused in svmStrict (self-signed): only whether the validator was called matters
+    end;
+  end;
+
+begin
+  LLog := TValidationLog.Create;
+  try
+    LValidatorObj := TIAM4DSSLCertificateValidator.Create;
+    LValidator := LValidatorObj;
+    LValidatorObj.OnCertificateValidation := LLog.CertificateValidation;
+    LJWKS := TIAM4DJWKSProvider.Create(TIAM4DHTTPClientConfig.Create(5000, 10000, svmStrict), LValidator);
+    (LJWKS as TIAM4DJWKSProvider).SetJWKSUri(ISSUER, ISSUER + '/certs');
+    Fetch;
+    LBefore := LLog.Text;
+    Check('strict, no pins: the platform alone validates (validator not called)', LBefore = '', LBefore);
+    LValidator.AddPinnedPublicKeys([PIN_RSA]);
+    // A failed fetch is not repeated at once: ClearCache forgets it, the next lookup fetches
+    LJWKS.ClearCache;
+    Fetch;
+    Check('pins added to the validator afterwards: the next fetch calls it', LLog.Text <> '', 'validator not called');
+    LJWKS := nil;
+    LValidator := nil;
+  finally
+    LLog.Free;
+  end;
+end;
+
+/// <summary>
+/// A JWKS provider in svmAllowSelfSigned with a validator pinned to another key: the fetch is
+/// refused by the pin check of that validator (the HTTP client of the factory comes with a
+/// callback of its own, which knows no pins)
+/// </summary>
+procedure CheckSelfSignedProviderPins;
+const
+  ISSUER = 'https://127.0.0.1:18943';
+var
+  LValidatorObj: TIAM4DSSLCertificateValidator;
+  LValidator: IIAM4DSSLCertificateValidator;
+  LLog: TValidationLog;
+  LJWKS: IIAM4DJWKSProvider;
+begin
+  LLog := TValidationLog.Create;
+  try
+    LValidatorObj := TIAM4DSSLCertificateValidator.Create;
+    LValidator := LValidatorObj;
+    LValidator.SetValidationMode(svmAllowSelfSigned);
+    LValidator.AddPinnedPublicKeys([PIN_OTHER]);
+    LValidatorObj.OnCertificateValidation := LLog.CertificateValidation;
+    LJWKS := TIAM4DJWKSProvider.Create(TIAM4DHTTPClientConfig.Create(5000, 10000, svmAllowSelfSigned), LValidator);
+    (LJWKS as TIAM4DJWKSProvider).SetJWKSUri(ISSUER, ISSUER + '/certs');
+    try
+      LJWKS.GetPublicKey(ISSUER, 'any').Free;
+    except
+      // Refused: the log says by whom
+    end;
+    Check('self-signed provider with another pin: refused by the pin check', LLog.Text.Contains('Public key pinning failed'),
+      '[validator: ' + LLog.Text + ']');
+    LJWKS := nil;
+    LValidator := nil;
+  finally
+    LLog.Free;
+  end;
+end;
+/// <summary>
+/// A strict provider sharing the validator of its owner (AHoldSSLMode False, as the Keycloak client
+/// does): the owner switches the validator to svmAllowSelfSigned for a new configuration, the
+/// provider still refreshes in strict and refuses a self-signed certificate
+/// </summary>
+procedure CheckProviderKeepsItsMode;
+const
+  ISSUER = 'https://127.0.0.1:18943';
+var
+  LValidatorObj: TIAM4DSSLCertificateValidator;
+  LValidator: IIAM4DSSLCertificateValidator;
+  LLog: TValidationLog;
+  LJWKS: IIAM4DJWKSProvider;
+  LRefused: Boolean;
+begin
+  LLog := TValidationLog.Create;
+  try
+    LValidatorObj := TIAM4DSSLCertificateValidator.Create;
+    LValidator := LValidatorObj;
+    LValidatorObj.OnCertificateValidation := LLog.CertificateValidation;
+    LJWKS := TIAM4DJWKSProvider.Create(TIAM4DHTTPClientConfig.Create(5000, 10000, svmStrict), LValidator, False);
+    (LJWKS as TIAM4DJWKSProvider).SetJWKSUri(ISSUER, ISSUER + '/certs');
+    LValidator.SetValidationMode(svmAllowSelfSigned);
+    // The download fails (the IdP cannot be reached safely), not the lookup of the kid in keys
+    // that were downloaded
+    LRefused := False;
+    try
+      LJWKS.GetPublicKey(ISSUER, 'any').Free;
+    except
+      on E: Exception do
+        LRefused := E is EIAM4DJWKSUnavailableException;
+    end;
+    Check('strict provider, shared validator now self-signed: download refused', LRefused);
+    Check('strict provider, shared validator now self-signed: the certificate is not accepted',
+      not LLog.Text.Contains('Certificate accepted'), '[validator: ' + LLog.Text + ']');
+    LJWKS := nil;
+    LValidator := nil;
+  finally
+    LLog.Free;
+  end;
+end;
+{$ENDIF}
+
+/// <summary>
+/// A validator given to the builder (WithSSLValidator) checks the requests of the Keycloak client,
+/// the discovery of Build included: its event sees it, its pins refuse another key. The server
+/// answers no discovery document: Build then fails after the handshake
+/// </summary>
+procedure CheckGivenValidator;
+const
+  BASE_URL = 'https://127.0.0.1:18943';
+var
+  LValidatorObj: TIAM4DSSLCertificateValidator;
+  LValidator: IIAM4DSSLCertificateValidator;
+  LLog: TValidationLog;
+  LError: string;
+
+  function BuildError: string;
+  begin
+    Result := '';
+    try
+      TIAM4DClientConfigBuilder.New.ForPassword(BASE_URL, 'test', 'tls-test').WithAllowSelfSignedSSL
+        .WithSSLValidator(LValidator).Build;
+    except
+      on E: Exception do
+        Result := E.ClassName + ': ' + E.Message;
+    end;
+  end;
+
+begin
+  LLog := TValidationLog.Create;
+  try
+    LValidatorObj := TIAM4DSSLCertificateValidator.Create;
+    LValidator := LValidatorObj;
+    LValidatorObj.OnCertificateValidation := LLog.CertificateValidation;
+    LError := BuildError;
+    Check('validator given to the builder: its event sees the discovery of Build',
+      LLog.Text.Contains('Certificate accepted') and LError.StartsWith('EIAM4DDiscoveryFailedException'),
+      LError + ' [validator: ' + LLog.Text + ']');
+{$IFNDEF LINUX}
+    LValidator.AddPinnedPublicKeys([PIN_OTHER]);
+    LError := BuildError;
+    Check('validator given to the builder, another pin: the discovery of Build refused',
+      LLog.Text.Contains('Public key pinning failed') and LError.StartsWith('EIAM4DSSLCertificateException'),
+      LError + ' [validator: ' + LLog.Text + ']');
+{$ENDIF}
+    LValidator := nil;
+  finally
+    LLog.Free;
+  end;
+end;
+
 procedure RunChecks;
 {$IFDEF LINUX}
 var
@@ -288,6 +485,7 @@ begin
   CheckProbe('self-signed mode: expired certificate refused', svmAllowSelfSigned, nil, PORT_EXPIRED, ocRejected,
     'expired');
   CheckProbe('self-signed mode: ECDSA certificate accepted', svmAllowSelfSigned, nil, PORT_EC, ocAccepted);
+  CheckGivenValidator;
 
   Writeln('Public key pinning');
   {$IFDEF LINUX}
@@ -318,12 +516,16 @@ begin
   // A second client of the same process: the pin is checked again (no TLS session reuse that skips it)
   CheckProbe('pin checked again by a later client: other pin refused', svmAllowSelfSigned, [PIN_OTHER], PORT_RSA,
     ocRejected, 'Public key pinning failed');
+  CheckPinsAddedLater;
+  CheckSelfSignedProviderPins;
+  CheckProviderKeepsItsMode;
   {$ENDIF}
 end;
 
 var
   LServers: array of TTLSServer;
   LDir: string;
+  LWaited: Integer;
 begin
   ReportMemoryLeaksOnShutdown := True;
   try
@@ -345,6 +547,17 @@ begin
     finally
       for var LServer in LServers do
         LServer.Free;
+      // A stopped server leaves its connection threads to free themselves (FreeOnTerminate): wait
+      // until they are destroyed (their destructor decrements the count), or the process may end
+      // first and they are reported as leaks. A thread still alive after 10 s is reported as one
+      {$WARN SYMBOL_DEPRECATED OFF}
+      LWaited := 0;
+      while (GThreadCount.Value > 0) and (LWaited < 10000) do
+      begin
+        Sleep(10);
+        Inc(LWaited, 10);
+      end;
+      {$WARN SYMBOL_DEPRECATED ON}
     end;
     Writeln;
     Writeln(Format('Passed: %d  Failed: %d', [GPassed, GFailed]));

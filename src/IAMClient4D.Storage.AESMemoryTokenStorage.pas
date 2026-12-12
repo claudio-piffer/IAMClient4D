@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Storage.AESMemoryTokenStorage.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -76,6 +76,9 @@ type
     FHasTokens: Boolean;
     FAccessTokenExpiry: TDateTime;
     FRefreshTokenExpiry: TDateTime;
+    // Lifetimes in seconds (TIAM4DTokenExpiry): they cap the buffer
+    FAccessTokenLifetime: Integer;
+    FRefreshTokenLifetime: Integer;
     FTokenExpiryBufferSeconds: Integer;
     FLock: TLightweightMREW;
 
@@ -161,6 +164,8 @@ begin
   FHasTokens := False;
   FAccessTokenExpiry := 0;
   FRefreshTokenExpiry := 0;
+  FAccessTokenLifetime := 0;
+  FRefreshTokenLifetime := 0;
   FTokenExpiryBufferSeconds := ATokenExpiryBufferSeconds;
 end;
 
@@ -203,6 +208,8 @@ begin
   FHasTokens := False;
   FAccessTokenExpiry := 0;
   FRefreshTokenExpiry := 0;
+  FAccessTokenLifetime := 0;
+  FRefreshTokenLifetime := 0;
 end;
 
 function TIAM4DAESMemoryTokenStorageRawKey32.TokenRecordToBytes(const ATokens: TIAM4DTokens): TBytes;
@@ -290,18 +297,19 @@ begin
 
       LOutBlob := TBytes.Create(BLOB_FORMAT_VERSION_MAJOR, BLOB_FORMAT_VERSION_MINOR) + LCiph;
 
+      // Nothing above changed the storage, nothing below raises: a save that fails keeps the
+      // previous tokens (contract of IIAM4DTokenStorage.SaveTokens)
       SecureWipe(FEncryptedBlob);
       FEncryptedBlob := LOutBlob;
 
       FAccessTokenExpiry := Tokens.AccessTokenExpiry;
       FRefreshTokenExpiry := Tokens.RefreshTokenExpiry;
+      FAccessTokenLifetime := TIAM4DTokenExpiry.AccessLifetimeSeconds(Tokens);
+      FRefreshTokenLifetime := TIAM4DTokenExpiry.RefreshLifetimeSeconds(Tokens);
       FHasTokens := True;
     except
       on E: Exception do
-      begin
-        ClearTokensUnlocked;
         raise EIAM4DStorageException.CreateFmt('Failed to save tokens (RawKey32): %s', [E.Message]);
-      end;
     end;
   finally
     SecureWipe(LPlain);
@@ -376,26 +384,22 @@ begin
 end;
 
 function TIAM4DAESMemoryTokenStorageRawKey32.IsAccessTokenValid: Boolean;
-var
-  LBufferDays: Double;
 begin
   FLock.BeginRead;
   try
-    LBufferDays := FTokenExpiryBufferSeconds / IAM4D_SECOND_PER_DAY;
-    Result := FHasTokens and (TDateTime.NowUTC < (FAccessTokenExpiry - LBufferDays));
+    Result := FHasTokens and
+      TIAM4DTokenExpiry.IsValid(FAccessTokenExpiry, FAccessTokenLifetime, FTokenExpiryBufferSeconds);
   finally
     FLock.EndRead;
   end;
 end;
 
 function TIAM4DAESMemoryTokenStorageRawKey32.IsRefreshTokenValid: Boolean;
-var
-  LBufferDays: Double;
 begin
   FLock.BeginRead;
   try
-    LBufferDays := FTokenExpiryBufferSeconds / IAM4D_SECOND_PER_DAY;
-    Result := FHasTokens and (TDateTime.NowUTC < (FRefreshTokenExpiry - LBufferDays));
+    Result := FHasTokens and
+      TIAM4DTokenExpiry.IsValid(FRefreshTokenExpiry, FRefreshTokenLifetime, FTokenExpiryBufferSeconds);
   finally
     FLock.EndRead;
   end;

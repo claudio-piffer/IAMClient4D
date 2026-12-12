@@ -49,14 +49,17 @@ type
   /// (default 3600). The key holds the SSL validation mode, so a strict client never reuses
   /// a document fetched by a client accepting self-signed certificates; a client with pinned
   /// public keys bypasses the cache. Clear forgets every entry (e.g. after moving a realm).
-  /// Thread-safe.
+  /// The lifetime runs on TIAM4DPlatformUtils.MonotonicMilliseconds: system time changes do not
+  /// touch it, the time the system sleeps counts.
+  /// Thread-safe. After the class destructor (a thread that outlives the unit) it is disabled:
+  /// nothing is stored or found, Count is 0.
   /// </remarks>
   TIAM4DDiscoveryCache = class sealed
   private
     type
       TEntry = record
         Endpoints: TIAM4DWellKnownEndpoints;
-        ExpiresAt: UInt64;
+        ExpiresAt: Int64; // TIAM4DPlatformUtils.MonotonicMilliseconds
       end;
     class var FLock: TCriticalSection;
     class var FItems: TDictionary<string, TEntry>;
@@ -96,6 +99,15 @@ type
 
 implementation
 
+uses
+  IAMClient4D.Common.UnitGate,
+  IAMClient4D.Common.PlatformUtils;
+
+var
+  // Gate of FLock, FItems, FEnabled and FTimeToLiveSeconds, open from the class constructor to the
+  // class destructor
+  GGate: TIAM4DUnitGate;
+
 { TIAM4DDiscoveryCache }
 
 class constructor TIAM4DDiscoveryCache.Create;
@@ -104,12 +116,17 @@ begin
   FItems := TDictionary<string, TEntry>.Create;
   FEnabled := True;
   FTimeToLiveSeconds := DEFAULT_TIME_TO_LIVE_SECONDS;
+  GGate.Open;
 end;
 
 class destructor TIAM4DDiscoveryCache.Destroy;
 begin
-  FItems.Free;
-  FLock.Free;
+  // A thread that comes later finds the gate closed; one that does not leave it keeps the globals
+  if GGate.Close then
+  begin
+    FreeAndNil(FItems);
+    FreeAndNil(FLock);
+  end;
 end;
 
 class function TIAM4DDiscoveryCache.KeyOf(const ARealmURL: string;
@@ -124,19 +141,25 @@ var
 begin
   Result := False;
   AEndpoints := Default(TIAM4DWellKnownEndpoints);
-  FLock.Acquire;
+  if not GGate.Enter then
+    Exit;
   try
-    if not FEnabled or not FItems.TryGetValue(AKey, LEntry) then
-      Exit;
-    if TThread.GetTickCount64 >= LEntry.ExpiresAt then
-    begin
-      FItems.Remove(AKey);
-      Exit;
+    FLock.Acquire;
+    try
+      if not FEnabled or not FItems.TryGetValue(AKey, LEntry) then
+        Exit;
+      if TIAM4DPlatformUtils.MonotonicMilliseconds >= LEntry.ExpiresAt then
+      begin
+        FItems.Remove(AKey);
+        Exit;
+      end;
+      AEndpoints := LEntry.Endpoints;
+      Result := True;
+    finally
+      FLock.Release;
     end;
-    AEndpoints := LEntry.Endpoints;
-    Result := True;
   finally
-    FLock.Release;
+    GGate.Leave;
   end;
 end;
 
@@ -144,67 +167,103 @@ class procedure TIAM4DDiscoveryCache.Put(const AKey: string; const AEndpoints: T
 var
   LEntry: TEntry;
 begin
-  FLock.Acquire;
+  if not GGate.Enter then
+    Exit;
   try
-    if not FEnabled then
-      Exit;
-    LEntry.Endpoints := AEndpoints;
-    LEntry.ExpiresAt := TThread.GetTickCount64 + UInt64(FTimeToLiveSeconds) * 1000;
-    FItems.AddOrSetValue(AKey, LEntry);
+    FLock.Acquire;
+    try
+      if not FEnabled then
+        Exit;
+      LEntry.Endpoints := AEndpoints;
+      LEntry.ExpiresAt := TIAM4DPlatformUtils.MonotonicMilliseconds + Int64(FTimeToLiveSeconds) * 1000;
+      FItems.AddOrSetValue(AKey, LEntry);
+    finally
+      FLock.Release;
+    end;
   finally
-    FLock.Release;
+    GGate.Leave;
   end;
 end;
 
 class procedure TIAM4DDiscoveryCache.Clear;
 begin
-  FLock.Acquire;
+  if not GGate.Enter then
+    Exit;
   try
-    FItems.Clear;
+    FLock.Acquire;
+    try
+      FItems.Clear;
+    finally
+      FLock.Release;
+    end;
   finally
-    FLock.Release;
+    GGate.Leave;
   end;
 end;
 
 class function TIAM4DDiscoveryCache.Count: Integer;
 begin
-  FLock.Acquire;
+  if not GGate.Enter then
+    Exit(0);
   try
-    Result := FItems.Count;
+    FLock.Acquire;
+    try
+      Result := FItems.Count;
+    finally
+      FLock.Release;
+    end;
   finally
-    FLock.Release;
+    GGate.Leave;
   end;
 end;
 
 class function TIAM4DDiscoveryCache.GetEnabled: Boolean;
 begin
-  FLock.Acquire;
+  if not GGate.Enter then
+    Exit(False);
   try
-    Result := FEnabled;
+    FLock.Acquire;
+    try
+      Result := FEnabled;
+    finally
+      FLock.Release;
+    end;
   finally
-    FLock.Release;
+    GGate.Leave;
   end;
 end;
 
 class procedure TIAM4DDiscoveryCache.SetEnabled(const AValue: Boolean);
 begin
-  FLock.Acquire;
+  if not GGate.Enter then
+    Exit;
   try
-    FEnabled := AValue;
-    if not AValue then
-      FItems.Clear;
+    FLock.Acquire;
+    try
+      FEnabled := AValue;
+      if not AValue then
+        FItems.Clear;
+    finally
+      FLock.Release;
+    end;
   finally
-    FLock.Release;
+    GGate.Leave;
   end;
 end;
 
 class function TIAM4DDiscoveryCache.GetTimeToLiveSeconds: Integer;
 begin
-  FLock.Acquire;
+  if not GGate.Enter then
+    Exit(DEFAULT_TIME_TO_LIVE_SECONDS);
   try
-    Result := FTimeToLiveSeconds;
+    FLock.Acquire;
+    try
+      Result := FTimeToLiveSeconds;
+    finally
+      FLock.Release;
+    end;
   finally
-    FLock.Release;
+    GGate.Leave;
   end;
 end;
 
@@ -212,11 +271,17 @@ class procedure TIAM4DDiscoveryCache.SetTimeToLiveSeconds(const AValue: Integer)
 begin
   if AValue <= 0 then
     raise EArgumentOutOfRangeException.Create('Discovery cache time to live must be > 0');
-  FLock.Acquire;
+  if not GGate.Enter then
+    Exit;
   try
-    FTimeToLiveSeconds := AValue;
+    FLock.Acquire;
+    try
+      FTimeToLiveSeconds := AValue;
+    finally
+      FLock.Release;
+    end;
   finally
-    FLock.Release;
+    GGate.Leave;
   end;
 end;
 

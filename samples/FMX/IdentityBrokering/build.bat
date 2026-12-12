@@ -1,7 +1,7 @@
 @echo off
 rem Builds the FMX sample IdentityBrokeringMobile.
-rem Usage: build.bat [Android64^|Android^|Win64^|Win32] [install]   (default Android64)
-rem Android: builds and packages the APK (Build;Deploy); "install" then installs it with adb
+rem Usage: build.bat [Android64^|Win64^|Win32] [install]   (default Android64)
+rem Android64: builds and packages the APK (Build;Deploy); "install" then installs it with adb
 rem (phone connected with USB debugging). Win32 and Win64: build only.
 rem Set RSVARS to the rsvars.bat of a different RAD Studio installation, ADB to the adb.exe to use.
 setlocal
@@ -21,7 +21,6 @@ cd /d "%~dp0"
 
 set "MSBUILD_TARGETS=Build"
 if /i "%TARGET%"=="Android64" set "MSBUILD_TARGETS=Build;Deploy"
-if /i "%TARGET%"=="Android" set "MSBUILD_TARGETS=Build;Deploy"
 
 msbuild IdentityBrokeringMobile.dproj /t:%MSBUILD_TARGETS% /p:Config=Debug /p:Platform=%TARGET% /v:minimal /nologo
 if errorlevel 1 (

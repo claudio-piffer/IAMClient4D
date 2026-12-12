@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Callback.Handler.Local.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -90,6 +90,11 @@ type
       const AAppActivation: TIAM4DAppActivation = aaNone;
       const ALoopbackRedirectHost: TIAM4DLoopbackRedirectHost = lrhLocalhost); reintroduce;
     destructor Destroy; override;
+    /// <summary>
+    /// Texts of the page of an accepted callback and of the error page: the non-empty ones of
+    /// APages replace the defaults (TIAM4DClientConfig.CallbackPages). Thread-safe
+    /// </summary>
+    procedure SetCallbackPages(const APages: TIAM4DCallbackPages);
   end;
 
 implementation
@@ -127,6 +132,11 @@ begin
   DoStop;
   FCallbackServer := nil;
   inherited;
+end;
+
+procedure TIAM4DLocalCallbackHandler.SetCallbackPages(const APages: TIAM4DCallbackPages);
+begin
+  FCallbackServer.PageTexts := TIAM4DCallbackPageTexts.CreateDefault.WithPages(APages);
 end;
 
 procedure TIAM4DLocalCallbackHandler.DoStart;

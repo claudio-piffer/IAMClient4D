@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Callback.Handler.External.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -94,7 +94,8 @@ type
 
     /// <summary>
     /// The context of the flow. With the state of the flow it is also cleared, atomically: the same
-    /// callback twice (reload, two requests) exchanges the code once. Another state leaves it in place.
+    /// callback twice (reload, two requests) exchanges the code once. Another state leaves it in place,
+    /// also the one of a flow initialized while this one completes (TakeOAuthContext).
     /// </summary>
     function TakeContext(const AState: string): TIAM4DOAuthContext;
 
@@ -134,12 +135,12 @@ end;
 
 procedure TIAM4DExternalCallbackHandler.DoStart;
 begin
-  //don't remove
+  // Abstract in the base class: the external handler has no listener to start
 end;
 
 procedure TIAM4DExternalCallbackHandler.DoStop;
 begin
-  //don't remove
+  // Abstract in the base class: the external handler has no listener to stop
 end;
 
 function TIAM4DExternalCallbackHandler.DoIsListening: Boolean;
@@ -179,6 +180,7 @@ begin
       raise EIAM4DCallbackHandlerException.Create(
         'State mismatch in OAuth2 callback. This could indicate a CSRF attack or session mix-up.');
   finally
+    LContext.Clear;
     FLock.Release;
   end;
 end;
@@ -197,6 +199,7 @@ begin
 
     Result := LContext.PKCEVerifier;
   finally
+    LContext.Clear;
     FLock.Release;
   end;
 end;
@@ -215,6 +218,7 @@ begin
 
     Result := LContext.Nonce;
   finally
+    LContext.Clear;
     FLock.Release;
   end;
 end;
@@ -228,25 +232,16 @@ begin
     LContext := GetOAuthContext;
     Result := LContext.IsValid;
   finally
+    LContext.Clear;
     FLock.Release;
   end;
 end;
 
 function TIAM4DExternalCallbackHandler.TakeContext(const AState: string): TIAM4DOAuthContext;
-var
-  LEmpty: TIAM4DOAuthContext;
 begin
-  FLock.Acquire;
-  try
-    Result := GetOAuthContext;
-    if Result.IsValid and (not AState.IsEmpty) and SecureStringEquals(AState, Result.State) then
-    begin
-      LEmpty.Clear;
-      SetOAuthContext(LEmpty);
-    end;
-  finally
-    FLock.Release;
-  end;
+  // Compared and cleared in the lock of the context, the one every write of it takes: a flow
+  // initialized meanwhile keeps its context
+  Result := TakeOAuthContext(AState);
 end;
 
 procedure TIAM4DExternalCallbackHandler.ClearContext;

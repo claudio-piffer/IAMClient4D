@@ -1,8 +1,17 @@
 # Keycloak setup
 
-How to configure a Keycloak of your own for IAMClient4D: realm, clients for each scenario, users and roles. To try the library first, use the sample environment of [`Docker/`](../../Docker/README.md): its realm `iamclient4d` already has every client and user described here, and the export (`Docker/config/keycloak/realm/realm.json`) is a working reference.
+**English** | [Italiano](KeycloakSetup.it.md)
 
-Tested with Keycloak 25.0, 26.7 and 26.8. The labels are those of the Keycloak 26 admin console.
+This guide explains how to set up your own Keycloak instance for use with IAMClient4D. It covers realm configuration, client settings for different application scenarios, and the creation of users and roles.
+
+If you would like to try the library before configuring your own instance, start with the sample environment in [`Docker/`](../../Docker/README.md). Its `iamclient4d` realm already contains the clients and users described in this guide, with two exceptions:
+
+- A client for the password grant (`ForPassword`): none of the sample clients have *Direct access grants* enabled.
+- A service account for the [Admin REST API](#admin-rest-api-client): `iam4d-sample-service` has no `realm-management` roles. The sample instead calls the Admin API as the user `demo`, authenticated through `iam4d-sample-app`.
+
+You can configure both as described in the relevant sections below. The exported realm configuration (`Docker/config/keycloak/realm/realm.json`) is also available as a working reference.
+
+The configuration has been tested with Keycloak 25.0, 26.7 and 26.8. The instructions use the labels displayed in the Keycloak 26 admin console.
 
 ## Contents
 
@@ -15,67 +24,75 @@ Tested with Keycloak 25.0, 26.7 and 26.8. The labels are those of the Keycloak 2
 
 ## Administrator
 
-Keycloak 26 creates a temporary administrator at the first start (`KC_BOOTSTRAP_ADMIN_USERNAME` / `KC_BOOTSTRAP_ADMIN_PASSWORD`) and shows a warning until a permanent one exists.
+On first startup, Keycloak 26 creates a temporary administrator using `KC_BOOTSTRAP_ADMIN_USERNAME` and `KC_BOOTSTRAP_ADMIN_PASSWORD`. The admin console displays a warning until a permanent administrator account has been created.
 
-1. Realm `master`, *Users* > *Add user*: username, email, *Email verified* on. *Create*.
-2. *Credentials* > *Set password*, *Temporary* off.
-3. *Role mapping* > *Assign role* > *Realm roles*: `admin`.
-4. Sign out, sign in with the new administrator, then delete or disable the temporary one.
+1. In the `master` realm, go to *Users* > *Add user*. Enter the username and email address, enable *Email verified* and click *Create*.
+2. Go to *Credentials* > *Set password* and set a password with *Temporary* disabled.
+3. Go to *Role mapping* > *Assign role* > *Realm roles* and assign the `admin` role.
+4. Sign out and sign back in with the new administrator account. Once you have done so, delete or disable the temporary administrator.
 
 ## Realm
 
-*Create realm*, e.g. `myrealm`. The issuer is `<base URL>/realms/myrealm`; the base URL includes the relative path when Keycloak has one (the sample environment uses `/auth`: `http://localhost:18180/auth`). Pass the base URL and the realm name to the builder, not the issuer.
+Select *Create realm* and enter a name, for example `myrealm`. The issuer URL for this realm is `<base URL>/realms/myrealm`. If Keycloak is configured with a relative path, include it in the base URL. For example, the sample environment uses `/auth`, giving a base URL of `http://localhost:18180/auth`.
 
-Over the network Keycloak must be reachable through `https`: the library refuses `http://` to a host other than the loopback (`WithAllowInsecureHTTP` for test environments only) and refuses an `http` endpoint in the discovery document of an `https` realm.
+When configuring the IAMClient4D builder, pass the base URL and the realm name separately, rather than passing the full issuer URL.
+
+When accessing Keycloak over the network, use HTTPS. By default, the library rejects `http://` URLs that point to non-loopback hosts. You can explicitly allow insecure HTTP with `WithAllowInsecureHTTP`, but this option is intended for test environments only. The library also rejects any `http` endpoint advertised in the discovery document of an `https` realm.
 
 ## Clients
 
-*Clients* > *Create client*, type *OpenID Connect*. One client per kind of application:
+Go to *Clients* > *Create client* and select *OpenID Connect* as the client type. Create a separate client for each type of application, using the settings below:
 
 | Application | Client authentication | Authentication flow | Redirect URIs | Builder |
 |---|---|---|---|---|
 | Desktop app (local callback server) | off (public) | Standard flow | `http://localhost/oauth2callback`, `http://127.0.0.1/oauth2callback` | `ForAuthorizationCode` |
 | Mobile app (private-use scheme) | off (public) | Standard flow | `com.example.app:/oauth2callback` | `ForAuthorizationCode` + `WithAppRedirect` |
-| Web app (server side) | on (confidential) | Standard flow | `https://app.example.com/auth/callback` | `ForAuthorizationCode` with secret + `WithExternalCallback` |
-| Service to service | on (confidential) | Service accounts roles | none | `ForClientCredentials` |
+| Web app (server-side) | on (confidential) | Standard flow | `https://app.example.com/auth/callback` | `ForAuthorizationCode` with a client secret + `WithExternalCallback` |
+| Service-to-service | on (confidential) | Service accounts roles | none | `ForClientCredentials` |
 | Username and password | off or on | Direct access grants | none | `ForPassword` |
 
-For every Standard flow client, in *Advanced* > *Advanced settings*: *Proof Key for Code Exchange Code Challenge Method* `S256`. The library always sends PKCE S256; requiring it on the server refuses a client that does not.
+For each client using the Standard flow, go to *Advanced* > *Advanced settings* and set *Proof Key for Code Exchange Code Challenge Method* to `S256`. IAMClient4D always uses PKCE with S256. Enforcing this requirement in Keycloak ensures that clients which do not use it are rejected.
 
-Notes:
+Additional configuration notes:
 
-- **Loopback redirect URIs.** The local callback server listens on `/oauth2callback` of a port chosen by the system. Keycloak ignores the port of a loopback redirect URI (RFC 8252 7.3), so register it without a port. `WithLoopbackRedirectHost(lrhLoopbackIP)` uses `127.0.0.1` instead of `localhost`; `WithCallbackPort` fixes the port when a server compares the port too.
-- **Post logout redirect URIs.** A web app that sends the browser to `GenerateLogoutURL(APostLogoutRedirectURI)` must register that URI in *Valid post logout redirect URIs* (`+` repeats the redirect URIs).
-- **Direct access grants.** Keep them on a client of their own: the password grant cannot go through a brokered identity provider nor complete MFA or required actions.
-- **`at+jwt` access tokens.** *Advanced* > *Use "at+jwt" as access token header type* (attribute `access.token.header.type.rfc9068`) makes the access tokens RFC 9068 tokens. The DMVC filters accept them by default; a `TIAM4DJWTValidator` needs `SetAllowedHeaderTypes(['JWT', 'at+jwt'])` ([Security.md](Security.md)).
-- **Offline tokens.** Request the `offline_access` scope (`WithScopes`); the user needs the realm role `offline_access` (default role of new realms). `RevokeTokens` and `Logout` end the offline session.
+- **Loopback redirect URIs.** The local callback server listens on the `/oauth2callback` path, using a port selected by the operating system. Keycloak ignores the port when matching loopback redirect URIs (RFC 8252, section 7.3), so register the URI without a port. Use `WithLoopbackRedirectHost(lrhLoopbackIP)` to select `127.0.0.1` instead of `localhost`. If the server requires the port to match as well, use `WithCallbackPort` to configure a fixed port.
+- **Post logout redirect URIs.** If a web application redirects the browser to the URL returned by `GenerateLogoutURL(APostLogoutRedirectURI)`, register the post-logout redirect URI under *Valid post logout redirect URIs*. The `+` value reuses the configured redirect URIs.
+- **Direct access grants.** Enable these only on a dedicated client. The password grant cannot authenticate through a brokered identity provider, complete multi-factor authentication (MFA) or handle required actions.
+- **`at+jwt` access tokens.** Enable *Advanced* > *Use "at+jwt" as access token header type* (attribute `access.token.header.type.rfc9068`) to have Keycloak issue RFC 9068 access tokens. The DMVC filters accept this token type by default. When using `TIAM4DJWTValidator` directly, configure it with `SetAllowedHeaderTypes(['JWT', 'at+jwt'])` (see [Security.md](Security.md)).
+- **Offline tokens.** Request the `offline_access` scope using `WithScopes`. The user must also have the `offline_access` realm role, which is a default role in newly created realms. Both `RevokeTokens` and `Logout` end the offline session.
 
 ### Admin REST API client
 
-An application that manages users, roles or identity providers ([AdminAPI.md](AdminAPI.md), [IdentityBrokering.md](IdentityBrokering.md)) calls the Admin REST API with the token of a client:
+Applications that manage users, roles or identity providers (see [AdminAPI.md](AdminAPI.md) and [IdentityBrokering.md](IdentityBrokering.md)) authenticate their Admin REST API requests using an access token obtained in one of two ways:
 
-- a service account (*Service accounts roles* on), with the client roles of `realm-management` it needs: `view-users` / `query-users` to read, `manage-users` to change users, `manage-identity-providers` for identity providers, or `realm-admin` for everything;
-- or a user signed in through a client, with the same roles assigned to the user.
+- **Service account:** enable *Service accounts roles* on the client and assign the necessary `realm-management` client roles to the service account. Use `view-users` / `query-users` for read operations, `manage-users` for user management, `manage-identity-providers` for identity provider management, or `realm-admin` for full administrative access.
+- **Authenticated user:** assign the same administrative roles to the user account, then sign in through a client.
 
-With Keycloak 26.8.2 or later the token must also carry the audience of the `kc-admin-api` client scope, which is a default scope only of `admin-cli` and `security-admin-console`: *Clients* > the client > *Client scopes* > *Add client scope* > `kc-admin-api`, type *Default*. Without it every Admin API call answers 401.
+With Keycloak 26.8.2 or later, the access token must also contain the audience provided by the `kc-admin-api` client scope. By default, this scope is assigned only to `admin-cli` and `security-admin-console`.
+
+To add it to your client, go to *Clients*, select the client, then open *Client scopes* > *Add client scope*. Select `kc-admin-api` and add it as a *Default* scope. Without this audience, every Admin API request returns HTTP 401.
 
 ## API audience and roles
 
-A REST API validated by the DMVC filters ([DMVC.md](DMVC.md)) or by `TIAM4DJWTValidator` checks the audience of the token. Model the API as a client of its own (e.g. `api-server`, no flow enabled) with its client roles (e.g. `calculator-user`, `calculator-advanced`).
+When a REST API uses the DMVC filters (see [DMVC.md](DMVC.md)) or `TIAM4DJWTValidator` to validate access tokens, the token audience is checked. Represent the API as a separate Keycloak client, for example `api-server`, with no authentication flows enabled. Define the roles required by the API on that client, such as `calculator-user` and `calculator-advanced`.
 
-The clients that call the API add its audience: *Clients* > the calling client > *Client scopes* > the dedicated scope > *Configure a new mapper* > *Audience*, *Included Client Audience* `api-server`, *Add to access token* on. The access token then has `aud` `api-server` and the client roles of `api-server` in `resource_access`.
+Each client that calls the API must include the API's client ID in the audience of its access tokens. To configure this, go to *Clients*, select the calling client, then open *Client scopes* > the dedicated scope > *Configure a new mapper* > *Audience*. Set *Included Client Audience* to `api-server` and enable *Add to access token*.
+
+The resulting access token includes `api-server` in the `aud` claim and the user's client roles for `api-server` in `resource_access`.
 
 ## Users and roles
 
-*Users* > *Add user*, then *Credentials* > *Set password* (*Temporary* off for a test user; on, the first login asks for a new password, which the password grant reports as `EIAM4DAccountNotFullySetUpException`). Assign the client roles of the API in *Role mapping* > *Assign role* > *Client roles*.
+To create a user, go to *Users* > *Add user*, then open *Credentials* > *Set password*. For a test user, leave *Temporary* disabled. If this option is enabled, Keycloak asks the user to change the password at the first login. When using the password grant, this is reported as `EIAM4DAccountNotFullySetUpException`.
 
-The sample realm has `demo` (`realm-admin`), `student` (`calculator-user`) and `scientist` (`calculator-user`, `calculator-advanced`); the passwords are in [`Docker/README.md`](../../Docker/README.md).
+To assign the API's client roles to the user, go to *Role mapping* > *Assign role* > *Client roles*.
+
+The sample realm includes three users: `demo` with `realm-admin`, `student` with `calculator-user`, and `scientist` with both `calculator-user` and `calculator-advanced`. Their passwords are documented in [`Docker/README.md`](../../Docker/README.md).
 
 ## Check the configuration
 
-A desktop login against the realm, with the public client of the first row of the table:
+To check that the realm and client are configured correctly, try the following desktop login example using the public client described in the first row of the client configuration table:
 
-<!-- snippet ver=3.0 kind=body ctx=client,ui -->
+<!-- snippet ver=3.0 kind=body ctx=client,ui uses=IAMClient4D.User -->
 ```delphi
 LClient := TIAM4DClientConfigBuilder.New
   .ForAuthorizationCode('https://keycloak.example.com', 'myrealm', 'my-desktop-app')
@@ -84,7 +101,9 @@ LClient.StartAuthorizationFlowAsync
   .OnSuccess(
     procedure(const AAccessToken: string)
     begin
-      ShowMessage('Signed in as ' + LClient.GetIDTokenClaims.PreferredUsername);
+      var LUser := LClient.GetUser; // loaded by the login, no network call
+      if Assigned(LUser) then
+        ShowMessage('Signed in as ' + LUser.Username.ValueOrDefault(LUser.Sub));
     end)
   .OnError(
     procedure(const E: Exception)
@@ -94,4 +113,4 @@ LClient.StartAuthorizationFlowAsync
   .Run;
 ```
 
-The browser opens the Keycloak login page; after the login the library validates the id_token and the callback, and the promise completes. Errors: [Core.md](Core.md) and the troubleshooting of [`Docker/README.md`](../../Docker/README.md).
+The browser opens the Keycloak login page. Once the user has signed in, IAMClient4D validates the callback and the ID token, and the promise completes. If you encounter an error, refer to [Core.md](Core.md) for details about the exceptions or consult the troubleshooting section in [`Docker/README.md`](../../Docker/README.md).

@@ -62,6 +62,7 @@ implementation
 
 uses
   System.JSON,
+  IAMClient4D.User,
   uniGUIVars,
   MainModule,
   uniGUIApplication,
@@ -101,7 +102,8 @@ begin
   UniMemo1.Lines.Clear;
   UniMemo1.Lines.Add(LToken);
   LExpectedAud := Trim(ExpectedAUDEdit.Text);
-  LJWTValidator := TIAM4DJWTValidator.Create(UniMainModule.IAMClient.Issuer, LExpectedAud, svmAllowSelfSigned);
+  // Strict, as the client of MainModule: a self-signed Keycloak certificate is refused
+  LJWTValidator := TIAM4DJWTValidator.Create(UniMainModule.IAMClient.Issuer, LExpectedAud, svmStrict);
   try
     if LExpectedAud.IsEmpty then
       (LJWTValidator as IIAM4DJWTValidatorConfigurable).AudienceValidationEnabled := False;
@@ -139,16 +141,24 @@ end;
 
 procedure TMainForm.UserInfoButtonClick(Sender: TObject);
 var
-  LUserInfo: TIAM4DUserInfo;
+  LUser: IIAM4DUser;
+  LName: string;
 begin
   UniMemo1.Lines.Clear;
-  LUserInfo := UniMainModule.IAMClient.GetUserInfo;
-  UniMemo1.Lines.Add('=== User Info ===');
-  UniMemo1.Lines.Add('Sub: ' + LUserInfo.Sub);
-  UniMemo1.Lines.Add('Preferred Username: ' + LUserInfo.PreferredUsername);
-  UniMemo1.Lines.Add('Name: ' + LUserInfo.Name);
-  UniMemo1.Lines.Add('Email: ' + LUserInfo.Email);
-  UniMemo1.Lines.Add('Email Verified: ' + BoolToStr(LUserInfo.EmailVerified, True));
+  // Loaded by the login of this session: no network
+  LUser := UniMainModule.IAMClient.GetUser;
+  if not Assigned(LUser) then
+    Exit;
+  UniMemo1.Lines.Add('=== User ===');
+  UniMemo1.Lines.Add('Sub: ' + LUser.Sub);
+  UniMemo1.Lines.Add('Username: ' + LUser.Username.ValueOrDefault);
+  UniMemo1.Lines.Add('Name: ' + LUser.FullName.ValueOrDefault);
+  UniMemo1.Lines.Add('Email: ' + LUser.Email.ValueOrDefault);
+  if LUser.EmailVerified.HasValue then
+    UniMemo1.Lines.Add('Email Verified: ' + BoolToStr(LUser.EmailVerified.Value, True));
+  // Custom claims mapped in Keycloak (e.g. fiscal_code)
+  for LName in LUser.AttributeNames do
+    UniMemo1.Lines.Add(LName + ': ' + LUser.Attributes[LName]);
 end;
 
 procedure TMainForm.LogoutButtonClick(Sender: TObject);
@@ -166,12 +176,16 @@ begin
 end;
 
 procedure TMainForm.UniFormShow(Sender: TObject);
+var
+  LUser: IIAM4DUser;
 begin
   UniMemo1.Lines.Clear;
   if Assigned(UniMainModule.IAMClient) then
   begin
     UniMemo1.Lines.Add(UniMainModule.IAMClient.GetAccessToken);
-    UniStatusBar1.Panels.Items[0].Text := Format('Welcome %s', [UniMainModule.IAMClient.GetUserInfo.PreferredUsername]);
+    LUser := UniMainModule.IAMClient.GetUser;
+    if Assigned(LUser) then
+      UniStatusBar1.Panels.Items[0].Text := Format('Welcome %s', [LUser.Username.ValueOrDefault(LUser.Sub)]);
   end;
 end;
 

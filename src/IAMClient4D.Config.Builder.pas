@@ -1,9 +1,9 @@
 ﻿{
   ---------------------------------------------------------------------------
-  Unit Name  : IAMClient4D.Builder.pas
+  Unit Name  : IAMClient4D.Config.Builder.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -31,7 +31,9 @@ uses
   Async.Core,
   IAMClient4D.Core,
   IAMClient4D.Storage.Core,
-  IAMClient4D.Common.Security;
+  IAMClient4D.Common.Security,
+  IAMClient4D.Server.Callback.Core,
+  IAMClient4D.User;
 
 type
   /// <summary>
@@ -129,18 +131,49 @@ type
     /// Build raises ENotSupportedException on Linux
     /// </summary>
     function WithPinnedPublicKeys(const APublicKeyHashes: TArray<string>): IIAM4DClientConfigBuilder;
+    /// <summary>
+    /// SSL certificate validator of every request of the client, instead of one of its own: for an
+    /// OnCertificateValidation handler set before the discovery request of Build, for a validator
+    /// shared with other components (one SSL mode for all), or for an implementation of your own.
+    /// The client sets its mode (WithStrictSSL, WithAllowSelfSignedSSL) and adds the keys of
+    /// WithPinnedPublicKeys to it. See TIAM4DKeycloakClient.Create
+    /// </summary>
+    /// <remarks>
+    /// THTTPClient calls the validator only in svmAllowSelfSigned, with pinned keys, or on Android:
+    /// in svmStrict without pins the platform alone validates (TIAM4DHTTPClientSSLHelper.IsCallbackNeeded)
+    /// </remarks>
+    /// <exception cref="EArgumentNilException">AValidator is nil</exception>
+    function WithSSLValidator(const AValidator: IIAM4DSSLCertificateValidator): IIAM4DClientConfigBuilder;
 
+    /// <summary>
+    /// Sets the connection timeout in milliseconds (default 30000): name resolution and connection
+    /// </summary>
+    /// <exception cref="EArgumentOutOfRangeException">AMilliseconds is 0 or less</exception>
+    function WithConnectionTimeout(const AMilliseconds: Integer): IIAM4DClientConfigBuilder;
+    /// <summary>
+    /// Sets the response timeout in milliseconds (default 60000)
+    /// </summary>
+    /// <remarks>
+    /// It bounds each whole request of the client (discovery, token, user info, logout): past it
+    /// EIAM4DNetworkTimeoutException. Build waits for the discovery as long as it takes.
+    /// On macOS, iOS and Android it bounds only the wait for data, not the whole request: a
+    /// response that trickles in is not cut (see TIAM4DHTTPClientFactory.Execute).
+    /// </remarks>
+    /// <exception cref="EArgumentOutOfRangeException">AMilliseconds is 0 or less</exception>
+    function WithResponseTimeout(const AMilliseconds: Integer): IIAM4DClientConfigBuilder;
     /// <summary>
     /// Sets connection and response timeouts in milliseconds
     /// </summary>
     /// <remarks>
-    /// AResponseTimeoutMs bounds each whole request of the client (discovery, token, user info, logout):
-    /// past it EIAM4DNetworkTimeoutException. Build waits for the discovery as long as it takes.
+    /// Two adjacent Integer parameters can be swapped without a compiler error: use
+    /// WithConnectionTimeout and WithResponseTimeout. Both values are checked before either is set.
     /// </remarks>
     function WithTimeouts(const AConnectionTimeoutMs, AResponseTimeoutMs: Integer): IIAM4DClientConfigBuilder;
+      deprecated 'Use WithConnectionTimeout and WithResponseTimeout; removed in 4.0.0';
 
     /// <summary>
-    /// Sets token expiration buffer in seconds (default: 120 seconds)
+    /// Sets token expiration buffer in seconds (default: 120 seconds); the AES storage applies at
+    /// most half the lifetime of each token
     /// </summary>
     function WithTokenExpiryBuffer(const ABufferSeconds: Integer): IIAM4DClientConfigBuilder;
 
@@ -163,6 +196,9 @@ type
     /// Sends prompt in the authorization request. Example: WithPrompt(IAM4D_PROMPT_LOGIN) asks for
     /// the credentials even when the browser has an active Keycloak session.
     /// </summary>
+    /// <remarks>create is accepted also with other values (see IAM4D_PROMPT_CREATE).</remarks>
+    /// <exception cref="EArgumentException">A value that is not none, login, consent, create or
+    /// select_account, or none with another value</exception>
     function WithPrompt(const APrompt: string): IIAM4DClientConfigBuilder;
 
     /// <summary>
@@ -198,11 +234,47 @@ type
     function WithLoopbackRedirectHost(const AValue: TIAM4DLoopbackRedirectHost): IIAM4DClientConfigBuilder;
 
     /// <summary>
+    /// Texts of the pages the local callback server shows in the browser: title and message of the
+    /// page of an accepted callback and of the error page (plain text; empty keeps the default).
+    /// Example: WithCallbackPages(TIAM4DCallbackPages.Create('Accesso in corso', 'Torna all''applicazione.'))
+    /// </summary>
+    function WithCallbackPages(const AValue: TIAM4DCallbackPages): IIAM4DClientConfigBuilder;
+
+    /// <summary>
     /// Accepts plain HTTP to a host other than the loopback for BaseURL and the external or app
     /// redirect URL. Without it, Build refuses such a configuration: code, tokens and credentials
     /// would travel in clear text. Test environments only (e.g. Keycloak on the LAN for a phone).
     /// </summary>
     function WithAllowInsecureHTTP(const AValue: Boolean = True): IIAM4DClientConfigBuilder;
+
+    /// <summary>
+    /// How the user of a login is loaded (IIAM4DClient.GetUser); default TIAM4DUserOptions.Default
+    /// </summary>
+    function WithUserOptions(const AValue: TIAM4DUserOptions): IIAM4DClientConfigBuilder;
+    /// <summary>
+    /// ulmAlwaysUserInfo (default): one call to the UserInfo endpoint at the login, merged over the
+    /// id_token claims; ulmAuto: the id_token when it has the required properties and claims, otherwise
+    /// as ulmAlwaysUserInfo; ulmTokenOnly: the id_token, never the network
+    /// </summary>
+    function WithUserLoadMode(const AMode: TIAM4DUserLoadMode): IIAM4DClientConfigBuilder;
+    /// <summary>Claim of every property of the user</summary>
+    function WithUserClaimMap(const AMap: TIAM4DUserClaimMap): IIAM4DClientConfigBuilder;
+    /// <summary>
+    /// Claim of one property of the user, the others unchanged. Example: WithUserClaim(upUsername, 'upn');
+    /// nested: WithUserClaim(upUsername, TIAM4DClaimRef.Path(['employee', 'id'])); '' disables it
+    /// </summary>
+    function WithUserClaim(const AProperty: TIAM4DUserProperty; const AClaim: TIAM4DClaimRef): IIAM4DClientConfigBuilder;
+    /// <summary>
+    /// Properties whose claims the id_token must have to be used in ulmAuto, otherwise the UserInfo
+    /// endpoint is called. Default [upUsername, upGivenName, upFamilyName]; [] = at least one claim
+    /// of the person
+    /// </summary>
+    function WithUserRequiredProperties(const AProperties: TIAM4DUserProperties): IIAM4DClientConfigBuilder;
+    /// <summary>
+    /// Claims the id_token must have to be used in ulmAuto, otherwise the UserInfo endpoint is
+    /// called. Example (SPID): WithUserRequiredClaims(['fiscal_code'])
+    /// </summary>
+    function WithUserRequiredClaims(const AClaims: array of TIAM4DClaimRef): IIAM4DClientConfigBuilder;
 
     /// <summary>
     /// Builds and configures the client synchronously
@@ -222,6 +294,8 @@ type
   /// Memory: Sensitive data (keys, passwords) is zeroed in destructor.
   /// Validation: Build methods validate configuration before creating client.
   /// </remarks>
+  // It implements WithTimeouts, deprecated for the users of the interface
+  {$WARN SYMBOL_DEPRECATED OFF}
   TIAM4DClientConfigBuilder = class(TInterfacedObject, IIAM4DClientConfigBuilder)
   private
     FConfig: TIAM4DClientConfig;
@@ -235,6 +309,7 @@ type
     FCallbackMode: TIAM4DCallbackMode;
 
     FPinnedPublicKeys: TArray<string>;
+    FSSLValidator: IIAM4DSSLCertificateValidator;
 
     procedure EnsureConfigInitialized;
     /// <summary>
@@ -292,7 +367,14 @@ type
 
     function WithPinnedPublicKeys(const APublicKeyHashes: TArray<string>): IIAM4DClientConfigBuilder;
 
+    function WithSSLValidator(const AValidator: IIAM4DSSLCertificateValidator): IIAM4DClientConfigBuilder;
+
+    function WithConnectionTimeout(const AMilliseconds: Integer): IIAM4DClientConfigBuilder;
+
+    function WithResponseTimeout(const AMilliseconds: Integer): IIAM4DClientConfigBuilder;
+
     function WithTimeouts(const AConnectionTimeoutMs, AResponseTimeoutMs: Integer): IIAM4DClientConfigBuilder;
+      deprecated 'Use WithConnectionTimeout and WithResponseTimeout; removed in 4.0.0';
 
     function WithTokenExpiryBuffer(const ABufferSeconds: Integer): IIAM4DClientConfigBuilder;
 
@@ -312,7 +394,16 @@ type
 
     function WithLoopbackRedirectHost(const AValue: TIAM4DLoopbackRedirectHost): IIAM4DClientConfigBuilder;
 
+    function WithCallbackPages(const AValue: TIAM4DCallbackPages): IIAM4DClientConfigBuilder;
+
     function WithAllowInsecureHTTP(const AValue: Boolean = True): IIAM4DClientConfigBuilder;
+
+    function WithUserOptions(const AValue: TIAM4DUserOptions): IIAM4DClientConfigBuilder;
+    function WithUserLoadMode(const AMode: TIAM4DUserLoadMode): IIAM4DClientConfigBuilder;
+    function WithUserClaimMap(const AMap: TIAM4DUserClaimMap): IIAM4DClientConfigBuilder;
+    function WithUserClaim(const AProperty: TIAM4DUserProperty; const AClaim: TIAM4DClaimRef): IIAM4DClientConfigBuilder;
+    function WithUserRequiredProperties(const AProperties: TIAM4DUserProperties): IIAM4DClientConfigBuilder;
+    function WithUserRequiredClaims(const AClaims: array of TIAM4DClaimRef): IIAM4DClientConfigBuilder;
 
     function BuildAsync: IAsyncPromise<IIAM4DClient>;
 
@@ -322,6 +413,9 @@ type
   end;
 
 implementation
+
+// Checked when the type section closes, at the implementation keyword
+{$WARN SYMBOL_DEPRECATED DEFAULT}
 
 uses
   IAMClient4D.Common.CryptoUtils,
@@ -368,6 +462,7 @@ begin
   end;
 
   FCustomStorage := nil;
+  FSSLValidator := nil;
 
   inherited;
 end;
@@ -379,6 +474,8 @@ begin
       'Configuration not initialized. Call ForAuthorizationCode(), ForClientCredentials() or ForPassword() first.');
 end;
 
+// The factories of TIAM4DClientConfig are deprecated for their users: the builder replaces them
+{$WARN SYMBOL_DEPRECATED OFF}
 function TIAM4DClientConfigBuilder.ForAuthorizationCode(
   const ABaseURL, ARealm, AClientID: string;
   const AClientSecret: string): IIAM4DClientConfigBuilder;
@@ -443,6 +540,8 @@ var
   LAppActivation: TIAM4DAppActivation;
   LLoopbackRedirectHost: TIAM4DLoopbackRedirectHost;
   LAllowInsecureHTTP: Boolean;
+  LUserOptions: TIAM4DUserOptions;
+  LCallbackPages: TIAM4DCallbackPages;
 begin
   // ACR values and identity provider need the authorization endpoint
   if FConfig.GrantType = gtAuthorizationCode then
@@ -462,6 +561,8 @@ begin
   LAppActivation := FConfig.AppActivation;
   LLoopbackRedirectHost := FConfig.LoopbackRedirectHost;
   LAllowInsecureHTTP := FConfig.AllowInsecureHTTP;
+  LUserOptions := FConfig.UserOptions;
+  LCallbackPages := FConfig.CallbackPages;
 
   FConfig := TIAM4DClientConfig.Create(
     FConfig.BaseURL,
@@ -482,8 +583,11 @@ begin
     .WithCallbackPort(LCallbackPort)
     .WithAppActivation(LAppActivation)
     .WithLoopbackRedirectHost(LLoopbackRedirectHost)
-    .WithAllowInsecureHTTP(LAllowInsecureHTTP);
+    .WithAllowInsecureHTTP(LAllowInsecureHTTP)
+    .WithUserOptions(LUserOptions)
+    .WithCallbackPages(LCallbackPages);
 end;
+{$WARN SYMBOL_DEPRECATED DEFAULT}
 
 function TIAM4DClientConfigBuilder.WithIAMClient4DAESStorage: IIAM4DClientConfigBuilder;
 begin
@@ -624,6 +728,55 @@ end;
 function TIAM4DClientConfigBuilder.WithPinnedPublicKeys(const APublicKeyHashes: TArray<string>): IIAM4DClientConfigBuilder;
 begin
   FPinnedPublicKeys := Copy(APublicKeyHashes);
+  Result := Self;
+end;
+
+function TIAM4DClientConfigBuilder.WithSSLValidator(const AValidator: IIAM4DSSLCertificateValidator): IIAM4DClientConfigBuilder;
+begin
+  if not Assigned(AValidator) then
+    raise EArgumentNilException.Create('SSL validator cannot be nil');
+
+  FSSLValidator := AValidator;
+  Result := Self;
+end;
+
+function TIAM4DClientConfigBuilder.WithConnectionTimeout(const AMilliseconds: Integer): IIAM4DClientConfigBuilder;
+begin
+  EnsureConfigInitialized;
+
+  if AMilliseconds <= 0 then
+    raise EArgumentOutOfRangeException.Create('Connection timeout must be > 0');
+
+  RebuildConfig(
+    FConfig.Scopes,
+    FConfig.SSLValidationMode,
+    AMilliseconds,
+    FConfig.ResponseTimeout,
+    FConfig.ExternalCallbackURL,
+    FConfig.TokenExpiryBufferSeconds,
+    FConfig.AcrValues,
+    FConfig.IdpHint);
+
+  Result := Self;
+end;
+
+function TIAM4DClientConfigBuilder.WithResponseTimeout(const AMilliseconds: Integer): IIAM4DClientConfigBuilder;
+begin
+  EnsureConfigInitialized;
+
+  if AMilliseconds <= 0 then
+    raise EArgumentOutOfRangeException.Create('Response timeout must be > 0');
+
+  RebuildConfig(
+    FConfig.Scopes,
+    FConfig.SSLValidationMode,
+    FConfig.ConnectionTimeout,
+    AMilliseconds,
+    FConfig.ExternalCallbackURL,
+    FConfig.TokenExpiryBufferSeconds,
+    FConfig.AcrValues,
+    FConfig.IdpHint);
+
   Result := Self;
 end;
 
@@ -780,10 +933,66 @@ begin
   Result := Self;
 end;
 
+function TIAM4DClientConfigBuilder.WithCallbackPages(const AValue: TIAM4DCallbackPages): IIAM4DClientConfigBuilder;
+begin
+  EnsureConfigInitialized;
+
+  if FConfig.GrantType <> gtAuthorizationCode then
+    raise EInvalidOpException.Create('Callback pages are only applicable for Authorization Code flow');
+
+  FConfig := FConfig.WithCallbackPages(AValue);
+  Result := Self;
+end;
+
 function TIAM4DClientConfigBuilder.WithAllowInsecureHTTP(const AValue: Boolean): IIAM4DClientConfigBuilder;
 begin
   EnsureConfigInitialized;
   FConfig := FConfig.WithAllowInsecureHTTP(AValue);
+  Result := Self;
+end;
+
+function TIAM4DClientConfigBuilder.WithUserOptions(const AValue: TIAM4DUserOptions): IIAM4DClientConfigBuilder;
+begin
+  EnsureConfigInitialized;
+  FConfig := FConfig.WithUserOptions(AValue);
+  Result := Self;
+end;
+
+function TIAM4DClientConfigBuilder.WithUserLoadMode(const AMode: TIAM4DUserLoadMode): IIAM4DClientConfigBuilder;
+begin
+  EnsureConfigInitialized;
+  FConfig := FConfig.WithUserOptions(FConfig.UserOptions.WithLoadMode(AMode));
+  Result := Self;
+end;
+
+function TIAM4DClientConfigBuilder.WithUserClaimMap(const AMap: TIAM4DUserClaimMap): IIAM4DClientConfigBuilder;
+begin
+  EnsureConfigInitialized;
+  FConfig := FConfig.WithUserOptions(FConfig.UserOptions.WithClaimMap(AMap));
+  Result := Self;
+end;
+
+function TIAM4DClientConfigBuilder.WithUserClaim(const AProperty: TIAM4DUserProperty;
+  const AClaim: TIAM4DClaimRef): IIAM4DClientConfigBuilder;
+begin
+  EnsureConfigInitialized;
+  FConfig := FConfig.WithUserOptions(FConfig.UserOptions.WithClaim(AProperty, AClaim));
+  Result := Self;
+end;
+
+function TIAM4DClientConfigBuilder.WithUserRequiredProperties(
+  const AProperties: TIAM4DUserProperties): IIAM4DClientConfigBuilder;
+begin
+  EnsureConfigInitialized;
+  FConfig := FConfig.WithUserOptions(FConfig.UserOptions.WithRequiredProperties(AProperties));
+  Result := Self;
+end;
+
+function TIAM4DClientConfigBuilder.WithUserRequiredClaims(
+  const AClaims: array of TIAM4DClaimRef): IIAM4DClientConfigBuilder;
+begin
+  EnsureConfigInitialized;
+  FConfig := FConfig.WithUserOptions(FConfig.UserOptions.WithRequiredClaims(AClaims));
   Result := Self;
 end;
 
@@ -864,7 +1073,7 @@ begin
 
   LStorage := CreateStorage;
 
-  Result := TIAM4DKeycloakClient.Create(FCallbackMode, LStorage);
+  Result := TIAM4DKeycloakClient.Create(FCallbackMode, LStorage, FSSLValidator);
 
   if Length(FPinnedPublicKeys) > 0 then
     Result.AddPinnedPublicKeys(FPinnedPublicKeys);
@@ -878,11 +1087,13 @@ var
   LStorage: IIAM4DTokenStorage;
   LCallbackMode: TIAM4DCallbackMode;
   LPinnedKeys: TArray<string>;
+  LSSLValidator: IIAM4DSSLCertificateValidator;
 begin
   ValidateBeforeBuild;
 
   LConfig := FConfig;
   LCallbackMode := FCallbackMode;
+  LSSLValidator := FSSLValidator;
   if Length(FPinnedPublicKeys) > 0 then
     LPinnedKeys := Copy(FPinnedPublicKeys);
 
@@ -891,7 +1102,7 @@ begin
   Result := TAsyncCore.New<IIAM4DClient>(
     function(const AOperationController: IAsyncOperation): IIAM4DClient
     begin
-      Result := TIAM4DKeycloakClient.Create(LCallbackMode, LStorage);
+      Result := TIAM4DKeycloakClient.Create(LCallbackMode, LStorage, LSSLValidator);
 
       if Length(LPinnedKeys) > 0 then
         Result.AddPinnedPublicKeys(LPinnedKeys);

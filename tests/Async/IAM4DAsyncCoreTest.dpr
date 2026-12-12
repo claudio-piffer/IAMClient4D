@@ -12,12 +12,15 @@ program IAM4DAsyncCoreTest;
 {$APPTYPE CONSOLE}
 
 uses
+  LateFinalizationU in '..\LateFinalizationU.pas',
+  AllocFailureU in '..\AllocFailureU.pas',
   System.SysUtils,
   System.Classes,
   System.Diagnostics,
   System.SyncObjs,
   System.Threading,
   Async.Core,
+  IAMClient4D.Common.UnitGate,
   IAMClient4D.Exceptions,
   IAMClient4D.Storage.Crypto.Interfaces;
 
@@ -1731,6 +1734,40 @@ begin
   Check(LDelay.WaitForCompletion(3000) = TAsyncOperationState.Cancelled, 'Delay(INFINITE) cancelled');
 end;
 
+// The wait before a retry cannot be scheduled (ScheduleRetry raises: here no memory for the callback
+// of its timer): the error of the attempt ends the operation at once, which does not stay Running
+procedure TestRetryTimerNotCreated;
+var
+  LOp: IAsyncOperation<Integer>;
+  LAttempts, LCalls: Integer;
+  LError: Exception;
+begin
+  LAttempts := 0;
+  LCalls := 0;
+  LOp := TAsyncCore.RunWithRetry<Integer>(
+    function(const AOp: IAsyncOperation): Integer
+    begin
+      raise ETestFieldException.Create(TInterlocked.Increment(LAttempts));
+    end, 3, 10, TBackoffStrategy.Fixed, 1000,
+    function(const E: Exception): Boolean
+    begin
+      // The next allocation of this thread is the callback of the timer of the retry: refused
+      if TInterlocked.Increment(LCalls) = 1 then
+        TAllocFailure.Arm;
+      Result := True;
+    end, TAsyncCallbackDispatchMode.dmInline);
+
+  Check(LOp.WaitForCompletion(5000) = TAsyncOperationState.Faulted,
+    'RunWithRetry: Faulted when the wait before the retry cannot be scheduled');
+  Check(LAttempts = 1, Format('no retry without the timer (%d attempts)', [LAttempts]));
+  LError := LOp.GetException;
+  try
+    Check((LError is ETestFieldException) and (LError.Message = 'Test error 1'), 'with the error of the attempt');
+  finally
+    LError.Free;
+  end;
+end;
+
 procedure TestRetryExhausted;
 var
   LOp: IAsyncOperation<Integer>;
@@ -2497,6 +2534,392 @@ begin
     'RunWithRetry: no timer left after the races');
 end;
 
+procedure TestThreadPool;
+var
+  LPool, LOther, LInTask, LInSuccess, LInFinally, LInContinuation, LInDelay, LInFromOperation: TThreadPool;
+  LInAttempt: array[1..2] of TThreadPool;
+  LAttempts: Integer;
+  LEvent: TEvent;
+  LSource: IAsyncTaskCompletionSource<Integer>;
+  LDelay: IAsyncOperation;
+begin
+  LEvent := TEvent.Create;
+  LPool := TThreadPool.Create;
+  try
+    TAsyncCore.ThreadPool := LPool;
+    try
+      TAsyncCore.Run<Integer>(
+        function(const AOp: IAsyncOperation): Integer
+        begin
+          LInTask := TThreadPool.Current;
+          Result := 1;
+        end,
+        procedure(const AValue: Integer)
+        begin
+          LInSuccess := TThreadPool.Current;
+        end,
+        nil,
+        procedure
+        begin
+          LInFinally := TThreadPool.Current;
+          LEvent.SetEvent;
+        end,
+        TAsyncCallbackDispatchMode.dmInline);
+      Check(WaitWithoutMainThread(LEvent), 'ThreadPool: Run completed');
+      Check(LInTask = LPool, 'ThreadPool: the task of Run runs on it');
+      Check((LInSuccess = LPool) and (LInFinally = LPool), 'ThreadPool: OnSuccess and OnFinally (dmInline) run on it');
+
+      LSource := TAsyncTaskCompletionSource<Integer>.Create(TAsyncCallbackDispatchMode.dmInline);
+      LInContinuation := nil;
+      LSource.SetResult(0);
+      Check(TAsyncCore.ContinueWith<Integer, Integer>(LSource.Operation,
+        function(const AValue: Integer): Integer
+        begin
+          LInContinuation := TThreadPool.Current;
+          Result := AValue;
+        end).WaitForResult(5000) = 0, 'ThreadPool: ContinueWith completed');
+      Check(LInContinuation = LPool, 'ThreadPool: the continuation of ContinueWith runs on it');
+
+      LAttempts := 0;
+      Check(TAsyncCore.RunWithRetry<Integer>(
+        function(const AOp: IAsyncOperation): Integer
+        begin
+          Result := TInterlocked.Increment(LAttempts);
+          if Result <= 2 then
+            LInAttempt[Result] := TThreadPool.Current;
+          if Result < 2 then
+            raise Exception.Create('transient');
+        end,
+        3, 10, TBackoffStrategy.Linear, 30000, nil, TAsyncCallbackDispatchMode.dmInline).WaitForResult(5000) = 2,
+        'ThreadPool: RunWithRetry completed at the second attempt');
+      Check((LInAttempt[1] = LPool) and (LInAttempt[2] = LPool),
+        'ThreadPool: the attempts of RunWithRetry, also the one after the timer, run on it');
+
+      LEvent.ResetEvent;
+      LInDelay := nil;
+      LDelay := TAsyncCore.Delay(200, TAsyncCallbackDispatchMode.dmInline);
+      LDelay.OnCompletion(
+        procedure
+        begin
+          LInDelay := TThreadPool.Current;
+          LEvent.SetEvent;
+        end);
+      Check(WaitWithoutMainThread(LEvent), 'ThreadPool: Delay completed');
+      Check(LInDelay = LPool, 'ThreadPool: Delay completes on it');
+      LDelay := nil;
+
+      LEvent.ResetEvent;
+      LInFromOperation := nil;
+      LSource := TAsyncTaskCompletionSource<Integer>.Create;
+      TAsyncCore.FromOperation<Integer>(LSource.Operation)
+        .DispatchMode(TAsyncCallbackDispatchMode.dmInline)
+        .OnSuccess(
+          procedure(const AValue: Integer)
+          begin
+            LInFromOperation := TThreadPool.Current;
+          end)
+        .OnFinally(
+          procedure
+          begin
+            LEvent.SetEvent;
+          end)
+        .Run;
+      LSource.SetResult(3);
+      Check(WaitWithoutMainThread(LEvent), 'ThreadPool: FromOperation completed');
+      Check(LInFromOperation = LPool, 'ThreadPool: FromOperation follows on it');
+      LSource := nil;
+    finally
+      TAsyncCore.ThreadPool := nil;
+    end;
+  finally
+    // Every operation has ended: Destroy waits for the threads that are still finishing
+    LPool.Free;
+  end;
+
+  // nil: the default pool, as TTask.Run(AProc), also from a task of another pool
+  LInTask := nil;
+  TAsyncCore.Run<Integer>(
+    function(const AOp: IAsyncOperation): Integer
+    begin
+      LInTask := TThreadPool.Current;
+      Result := 0;
+    end).WaitForResult(5000);
+  Check(LInTask = TThreadPool.Default, 'ThreadPool nil: Run on the default pool');
+  LInTask := nil;
+  LOther := TThreadPool.Create;
+  try
+    TTask.Run(
+      procedure
+      begin
+        TAsyncCore.Run<Integer>(
+          function(const AOp: IAsyncOperation): Integer
+          begin
+            LInTask := TThreadPool.Current;
+            Result := 0;
+          end).WaitForResult(5000);
+      end, LOther).Wait(5000);
+  finally
+    LOther.Free;
+  end;
+  Check(LInTask = TThreadPool.Default, 'ThreadPool nil: Run from a task of another pool still on the default pool');
+  LEvent.Free;
+end;
+
+// The gate of the globals of a unit (Async.Core and the units of the library)
+procedure TestUnitGate;
+var
+  LGate: TIAM4DUnitGate;
+  LInside, LLeave: TEvent;
+  LThread: TThread;
+  LStopwatch: TStopwatch;
+  LClosed: Boolean;
+begin
+  LGate := Default(TIAM4DUnitGate);
+  Check(not LGate.Enter and not LGate.IsOpen, 'gate: closed before Open');
+  LGate.Open;
+  Check(LGate.Enter and LGate.Enter, 'gate: open, Enter also nested');
+  LGate.Leave;
+  LGate.Leave;
+  LStopwatch := TStopwatch.StartNew;
+  Check(LGate.Close(2000) and (LStopwatch.ElapsedMilliseconds < 1000), 'gate: Close with no thread inside, at once');
+  Check(not LGate.Enter and not LGate.IsOpen, 'gate: closed, Enter fails');
+  Check(LGate.Close(100), 'gate: Close of a closed gate');
+
+  LGate.Open;
+  LInside := TEvent.Create(nil, True, False, '');
+  LLeave := TEvent.Create(nil, True, False, '');
+  try
+    LThread := TThread.CreateAnonymousThread(
+      procedure
+      begin
+        if LGate.Enter then
+        try
+          LInside.SetEvent;
+          LLeave.WaitFor(10000);
+        finally
+          LGate.Leave;
+        end;
+      end);
+    LThread.FreeOnTerminate := False;
+    LThread.Start;
+    try
+      Check(LInside.WaitFor(5000) = wrSignaled, 'gate: a thread inside');
+      LStopwatch := TStopwatch.StartNew;
+      LClosed := LGate.Close(300);
+      Check(not LClosed and (LStopwatch.ElapsedMilliseconds >= 290),
+        'gate: Close waits for the thread inside, then gives up');
+      Check(not LGate.Enter, 'gate: no thread enters once Close has started, while one is still inside');
+      LLeave.SetEvent;
+      LThread.WaitFor;
+      Check(LGate.Close(1000), 'gate: Close once the thread has left');
+    finally
+      LLeave.SetEvent;
+      LThread.Free;
+    end;
+  finally
+    LInside.Free;
+    LLeave.Free;
+  end;
+end;
+
+type
+  ELateProbe = class(Exception);
+
+// What a thread still alive finds when Async.Core is finalized under it, and afterwards: the checks
+// run in the finalization of LateFinalizationU
+procedure TestAfterFinalization;
+const
+  TIMED_OUT = -1;
+var
+  LPending: IAsyncOperation;
+  LRetry: IAsyncOperation<Integer>;
+  LFaulted: IAsyncTaskCompletionSource<Integer>;
+  LBase, LCallbacks, LDelayWoken, LRetryWoken: Integer;
+  LDelayEnded, LRetryEnded: TEvent;
+  LTaskReleased: Boolean;
+  LProbe: IReleaseProbe;
+
+  // A pool task that waits for AOperation without a timeout of its own (bounded here only so that a
+  // failed check does not keep the test from ending): its final state, or TIMED_OUT
+  procedure WaitOnPool(const AOperation: IAsyncOperation; AEnded: TEvent; AState: PInteger);
+  begin
+    TTask.Run(
+      procedure
+      begin
+        try
+          AState^ := Ord(AOperation.WaitForCompletion(20000));
+        except
+          on EAsyncTimeoutException do
+            AState^ := TIMED_OUT;
+        end;
+        AEnded.SetEvent;
+      end);
+  end;
+
+  // The task holds AProbe: released with the task
+  function FailingRetry(const AProbe: IReleaseProbe): IAsyncOperation<Integer>;
+  begin
+    Result := TAsyncCore.RunWithRetry<Integer>(
+      function(const AOp: IAsyncOperation): Integer
+      begin
+        AProbe.Touch;
+        raise Exception.Create('transient');
+      end, 1, 600000, TBackoffStrategy.Fixed, 600000, nil, TAsyncCallbackDispatchMode.dmInline);
+  end;
+
+  procedure CountCallbacks(const AOperation: IAsyncOperation; ACount: PInteger);
+  begin
+    AOperation.OnCompletion(
+      procedure
+      begin
+        TInterlocked.Increment(ACount^);
+      end);
+    AOperation.OnCancelled(
+      procedure
+      begin
+        TInterlocked.Increment(ACount^);
+      end);
+  end;
+
+begin
+  LBase := TAsyncCore.PendingTimerCount;
+  LPending := TAsyncCore.Delay(600000, TAsyncCallbackDispatchMode.dmInline);
+  LTaskReleased := False;
+  LProbe := TReleaseProbe.Create(@LTaskReleased);
+  LRetry := FailingRetry(LProbe);
+  LProbe := nil;
+  Check(SpinUntil(function: Boolean begin Result := TAsyncCore.PendingTimerCount >= LBase + 2; end),
+    'a delay and a retry wait left pending');
+  LFaulted := TAsyncTaskCompletionSource<Integer>.Create(TAsyncCallbackDispatchMode.dmInline);
+  LFaulted.SetException(ETestFieldException.Create(7));
+
+  // Pool tasks waiting on them when the unit is finalized: the RTL waits for the tasks at the exit
+  LCallbacks := 0;
+  CountCallbacks(LPending, @LCallbacks);
+  CountCallbacks(LRetry, @LCallbacks);
+  LDelayEnded := TEvent.Create(nil, True, False, '');
+  LRetryEnded := TEvent.Create(nil, True, False, '');
+  LDelayWoken := TIMED_OUT;
+  LRetryWoken := TIMED_OUT;
+  WaitOnPool(LPending, LDelayEnded, @LDelayWoken);
+  WaitOnPool(LRetry, LRetryEnded, @LRetryWoken);
+
+  // Timers, exception copies and the cloner registry from four threads, while the unit is finalized
+  TLateFinalization.StartWorkers('threads inside Async.Core during its finalization raise nothing', 4,
+    procedure
+    var
+      LDelay: IAsyncOperation;
+      LCopy: Exception;
+    begin
+      LDelay := TAsyncCore.Delay(1, TAsyncCallbackDispatchMode.dmInline);
+      TAsyncCore.Delay(600000, TAsyncCallbackDispatchMode.dmInline).Cancel;
+      TAsyncCore.PendingTimerCount;
+      LCopy := LFaulted.Operation.GetException;
+      try
+        if not (LCopy is ETestFieldException) then
+          raise Exception.Create('GetException: not a copy of the exception');
+      finally
+        LCopy.Free;
+      end;
+      TAsyncCore.RegisterExceptionCloner(ELateProbe,
+        function(const ASource: Exception): Exception
+        begin
+          Result := ELateProbe.Create(ASource.Message);
+        end);
+      TAsyncCore.RegisterExceptionCloner(ELateProbe, nil);
+      // Its timer is scheduled here and disposed by the pool thread of the task
+      if TAsyncCore.RunWithTimeout<Integer>(
+        function(const AOp: IAsyncOperation): Integer
+        begin
+          Result := 5;
+        end, 600000, TAsyncCallbackDispatchMode.dmInline).WaitForResult(10000) <> 5 then
+        raise Exception.Create('RunWithTimeout: wrong result');
+      LDelay.Cancel;
+    end);
+
+  TLateFinalization.Run('Async.Core after its finalization',
+    procedure
+    var
+      LOperation: IAsyncOperation;
+      LResult: IAsyncOperation<Integer>;
+      LSource: IAsyncTaskCompletionSource;
+      LCopy: Exception;
+      LAttempts: Integer;
+    begin
+      TLateFinalization.Check(TAsyncCore.PendingTimerCount = 0, 'PendingTimerCount is 0');
+
+      LOperation := TAsyncCore.Delay(10, TAsyncCallbackDispatchMode.dmInline);
+      TLateFinalization.Check(LOperation.State = TAsyncOperationState.Cancelled, 'Delay: cancelled at once');
+      LOperation := TAsyncCore.CreateCancellationTokenWithTimeout(10, TAsyncCallbackDispatchMode.dmInline);
+      TLateFinalization.Check(LOperation.State = TAsyncOperationState.Cancelled, 'timeout token: cancelled at once');
+      LSource := TAsyncTaskCompletionSource.Create(TAsyncCallbackDispatchMode.dmInline);
+      TAsyncCore.LinkCancellationToken(LSource.Operation, LOperation);
+      TLateFinalization.Check(not LSource.Operation.IsCancellationRequested,
+        'such a token does not cancel the operation linked to it');
+      LSource.SetResult;
+
+      LAttempts := 0;
+      LResult := TAsyncCore.RunWithRetry<Integer>(
+        function(const AOp: IAsyncOperation): Integer
+        begin
+          TInterlocked.Increment(LAttempts);
+          raise ETestFieldException.Create(9);
+        end, 3, 10, TBackoffStrategy.Fixed, 10, nil, TAsyncCallbackDispatchMode.dmInline);
+      TLateFinalization.Check((LResult.WaitForCompletion(10000) = TAsyncOperationState.Faulted) and (LAttempts = 1),
+        'RunWithRetry: a failed attempt that would be retried ends the operation as Faulted, no retry');
+      LCopy := LResult.GetException;
+      try
+        TLateFinalization.Check((LCopy is ETestFieldException) and (LCopy.Message = 'Test error 9'),
+          'RunWithRetry: with the error of the attempt');
+      finally
+        LCopy.Free;
+      end;
+
+      LResult := TAsyncCore.RunWithTimeout<Integer>(
+        function(const AOp: IAsyncOperation): Integer
+        begin
+          TThread.Sleep(200);
+          Result := 5;
+        end, 20, TAsyncCallbackDispatchMode.dmInline);
+      TLateFinalization.Check(LResult.WaitForResult(10000) = 5, 'RunWithTimeout: the task runs without timeout');
+
+      // Waiting when the unit was finalized
+      TLateFinalization.Check((LDelayEnded.WaitFor(5000) = wrSignaled) and (LRetryEnded.WaitFor(5000) = wrSignaled),
+        'pool tasks waiting on a delay and on a retry wait pending at the finalization are released');
+      TLateFinalization.Check((LDelayWoken = Ord(TAsyncOperationState.Cancelled)) and
+        (LRetryWoken = Ord(TAsyncOperationState.Cancelled)),
+        'they see both operations Cancelled');
+      TLateFinalization.Check(LCallbacks = 0, 'no OnCompletion or OnCancelled of them runs');
+      TLateFinalization.Check(LTaskReleased, 'the task of the abandoned RunWithRetry is released');
+      LPending.Cancel;
+      LRetry.Cancel;
+      TLateFinalization.Check((LPending.State = TAsyncOperationState.Cancelled) and
+        (LRetry.State = TAsyncOperationState.Cancelled) and (LCallbacks = 0),
+        'a later Cancel of them raises nothing and runs nothing');
+      // Released only after the end of the waiting tasks (bounded): they hold them
+      LDelayEnded.WaitFor(30000);
+      LRetryEnded.WaitFor(30000);
+      FreeAndNil(LDelayEnded);
+      FreeAndNil(LRetryEnded);
+
+      LCopy := LFaulted.Operation.GetException;
+      try
+        TLateFinalization.Check((LCopy is ETestFieldException) and (LCopy.Message = 'Test error 7'),
+          'GetException: a copy with class and message');
+      finally
+        LCopy.Free;
+      end;
+      TAsyncCore.RegisterExceptionCloner(ELateProbe,
+        function(const ASource: Exception): Exception
+        begin
+          Result := nil;
+        end);
+      TLateFinalization.Check(True, 'RegisterExceptionCloner raises nothing');
+      LPending := nil;
+      LRetry := nil;
+    end);
+end;
+
 procedure RunTest(const AName: string; const ATest: TProc);
 begin
   Writeln(AName);
@@ -2541,6 +2964,7 @@ begin
   RunTest('RunWithRetry, RunWithTimeout, Delay: default dispatch mode', TestDefaultDispatchModeUnchanged);
   RunTest('RunWithRetry: ExponentialJitter', TestRetryJitter);
   RunTest('RunWithRetry: retries exhausted', TestRetryExhausted);
+  RunTest('RunWithRetry: the wait before the retry cannot be scheduled', TestRetryTimerNotCreated);
   RunTest('RunWithRetry: cancellation of the task', TestRetryCancelSemantics);
   RunTest('RunWithRetry: the task is released', TestRetryReleasesTask);
   RunTest('RunWithRetry: a task referencing its operation', TestRetryTaskReferencesItsOperation);
@@ -2558,10 +2982,13 @@ begin
   RunTest('LinkCancellationToken releases a completed operation', TestLinkReleasesOperation);
   RunTest('Delay(INFINITE)', TestDelayInfinite);
   RunTest('CreateCancellationTokenWithTimeout: dispatch mode', TestTimeoutTokenDispatchMode);
+  RunTest('TAsyncCore.ThreadPool', TestThreadPool);
   RunTest('Timers disposed', TestTimerDisposal);
   RunTest('LinkCancellationToken', TestLinkCancellationToken);
   RunTest('Cancel racing completion', TestCancelRacesCompletion);
   RunTest('Timers pending at shutdown', TestPendingTimersAtShutdown);
+  RunTest('Gate of the globals of a unit', TestUnitGate);
+  RunTest('Threads that outlive the finalization', TestAfterFinalization);
 
   Writeln;
   Writeln(Format('Passed: %d  Failed: %d', [GPassed, GFailed]));

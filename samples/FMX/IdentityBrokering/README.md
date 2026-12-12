@@ -1,6 +1,8 @@
 # Identity Brokering (FMX sample, Android and iOS)
 
-FMX demo of IAMClient4D identity brokering for the phone: login straight to Microsoft Entra ID, a personal Microsoft account, Google, Facebook, SPID or CIE ID through Keycloak (`kc_idp_hint`), and the identity providers configured from the application through the Keycloak Admin REST API. It is the mobile version of [samples/VCL/IdentityBrokering](../../VCL/IdentityBrokering/README.md): same functions, same defaults, same test Keycloak. Android and Android64 are built, iOS device and simulator are compiled (no Mac here), Win32 and Win64 run it with the loopback server, handy while developing. RAD Studio 13.
+**English** | [Italiano](README.it.md)
+
+FMX demo of IAMClient4D identity brokering for the phone: login straight to Microsoft Entra ID, a personal Microsoft account, Google, Facebook, SPID or CIE ID through Keycloak (`kc_idp_hint`), and the identity providers configured from the application through the Keycloak Admin REST API. It is the mobile version of [samples/VCL/IdentityBrokering](../../VCL/IdentityBrokering/README.md): same functions, same defaults, same test Keycloak. Android64 is built (Android 32 bit is not a platform of the project), iOS device and simulator are compiled (no Mac here), Win32 and Win64 run it with the loopback server, handy while developing. RAD Studio 13.
 
 The login does not use a loopback server on the phone: Keycloak redirects the browser to `it.iam4d.identitybrokering:/oauth2callback`, a URI on a private-use scheme (RFC 8252 7.1) that the operating system hands back to the app.
 
@@ -43,7 +45,6 @@ The ports follow `Docker/.env` (`KC_PORT`, `SPID_CHECK_PORT`, `CIE_CHECK_PORT`).
 ```bat
 samples\FMX\IdentityBrokering\build.bat                 & rem Android64 (default): build and package the APK
 samples\FMX\IdentityBrokering\build.bat Android64 install   & rem and install it with adb (the phone must be connected)
-samples\FMX\IdentityBrokering\build.bat Android         & rem 32 bit
 samples\FMX\IdentityBrokering\build.bat Win64           & rem desktop, loopback redirect
 ```
 
@@ -83,7 +84,7 @@ If Android kills the app while the browser is open, the redirect finds no login 
 ## Notes and limits
 
 - `android:usesCleartextTraffic="true"` in `AndroidManifest.template.xml` is only for the local sample Keycloak over `http`; use `https` in a real app. On iOS, App Transport Security blocks cleartext `http` too (this sample's `info.plist.TemplateiOS.xml` does not change it): use an `https` Keycloak, or add the exception for your test host.
-- A private-use scheme can be claimed by another app; PKCE keeps it from using the code (RFC 8252 8.1). Safari asks the user to confirm opening the app (a follow-up could use `ASWebAuthenticationSession`).
+- A private-use scheme can be claimed by another app; PKCE keeps it from using the code (RFC 8252 8.1). Safari asks the user to confirm opening the app (this sample uses Safari; `TIAM4DAppRedirectListener.Install` can also open the login in an `ASWebAuthenticationSession`, with `ilbAuthenticationSession`).
 - `TIAM4DAppRedirectListener.Install` replaces the process-wide `TIAM4DPlatformUtils.OpenURLHandler` (to open Custom Tabs); `Uninstall` restores it.
 - The auto-cancel when the user comes back from the browser is a heuristic (`BecameActive` and no redirect within a second).
 - iOS is compiled only here: the Safari prompt, `CFBundleURLTypes` and the `OpenURL` event are not exercised.

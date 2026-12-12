@@ -58,7 +58,7 @@ type
     Base: Double;
   end;
 
-  // No string field: DMVC 3.5.0-rc10 leaks the managed fields of a bound
+  // No string field: DMVC 3.5.0 leaks the managed fields of a bound
   // record, so "unit" is read from the context by the handler
   TTrigQuery = record
     [MVCFromQueryString('value')]

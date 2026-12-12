@@ -35,6 +35,7 @@ uses
   IAMClient4D.Security.JWT,
   IAMClient4D.Exceptions,
   IAMClient4D.Config.Builder,
+  IAMClient4D.Keycloak,
   IAMClient4D.UserManagement.Core,
   IAMClient4D.UserManagement.Helpers,
   IAMClient4D.UserManagement.Keycloak,
@@ -1764,10 +1765,12 @@ var
   LConfig: TIAM4DClientConfig;
 begin
   Writeln('Login configuration (kc_idp_hint)');
+  {$WARN SYMBOL_DEPRECATED OFF} // the factories of the record are deprecated: still checked here
   LConfig := TIAM4DClientConfig.CreateForAuthorizationCode('https://kc.example.com', 'r', 'app');
   Check('no hint by default', LConfig.IdpHint = '');
   LConfig := TIAM4DClientConfig.CreateForAuthorizationCode('https://kc.example.com', 'r', 'app', nil,
     svmStrict, 30000, 60000, '', 120, nil, ' cie ');
+  {$WARN SYMBOL_DEPRECATED DEFAULT}
   Check('record hint trimmed', LConfig.IdpHint = 'cie');
 
   LBuilder := TIAM4DClientConfigBuilder.New
@@ -1778,7 +1781,8 @@ begin
   Check('kept by WithScopes', LBuilder.Config.IdpHint = 'entra');
   LBuilder.WithAllowSelfSignedSSL;
   LBuilder.WithStrictSSL;
-  LBuilder.WithTimeouts(1000, 2000);
+  LBuilder.WithConnectionTimeout(1000);
+  LBuilder.WithResponseTimeout(2000);
   LBuilder.WithTokenExpiryBuffer(10);
   LBuilder.WithAcrValues(['urn:keycloak:acr:2fa']);
   LBuilder.WithExternalCallback(CCallbackURL);
@@ -2227,6 +2231,35 @@ begin
       begin
         LUsers.RevokeUserSession('u1', 's1');
         Result := LServer.Requests.Contains('DELETE /admin/realms/r/sessions/s1 ');
+      end));
+    // Consent of a client: its clientId in the path, encoded; 404 when there is nothing to revoke
+    LServer.Reply(204, '');
+    Check('RevokeUserConsent', Safely(
+      function: Boolean
+      begin
+        LUsers.RevokeUserConsent('u1', 'my app');
+        Result := LServer.RequestCount = 1;
+      end));
+    Check('RevokeUserConsent request [' + LServer.RequestLine + ']',
+      LServer.RequestLine.StartsWith('DELETE /admin/realms/r/users/u1/consents/my%20app '));
+    LServer.Reply(404, '{"error":"Consent nor offline token not found"}');
+    CheckHTTPError('RevokeUserConsent, nothing to revoke: 404',
+      procedure
+      begin
+        LUsers.RevokeUserConsent('u1', 'app');
+      end, EIAM4DHTTPNotFoundException, 404, 'Consent nor offline token not found', 'Revoke user consent failed');
+    LServer.Reply(204, '');
+    Check('RevokeUserConsent with an empty client ID refused, no request', Raises(
+      procedure
+      begin
+        LUsers.RevokeUserConsent('u1', '');
+      end, EIAM4DInvalidConfigurationException) and (LServer.RequestCount = 0));
+    Check('RevokeUserConsentAsync', Safely(
+      function: Boolean
+      begin
+        (TIAM4DKeycloakUserManagerAsync.Create(LUsers) as IIAM4DUserManagerAsync)
+          .RevokeUserConsentAsync('u1', 'app').Run.WaitForCompletion(INFINITE, True);
+        Result := LServer.RequestLine.StartsWith('DELETE /admin/realms/r/users/u1/consents/app ');
       end));
     LServer.Reply(200, '[{"id":"u1","username":"mario.rossi","email":"mario.rossi+iam4d@example.com","enabled":true}]');
     Check('GetUserByEmail', Safely(
@@ -2731,6 +2764,59 @@ begin
       begin
         LUsers.GetUserByUsername('');
       end, EIAM4DInvalidUserDataException));
+    // A lookup whose item is not a user object: an invalid response, not an EInvalidCast
+    LServer.Reply(200, '["u9"]');
+    Check('GetUserByUsername, item not an object: EIAM4DJSONParseException', Raises(
+      procedure
+      begin
+        LUsers.GetUserByUsername('mario');
+      end, EIAM4DJSONParseException));
+    Check('TryGetUserByUsername, item not an object: EIAM4DJSONParseException', Raises(
+      procedure
+      begin
+        LUsers.TryGetUserByUsername('mario');
+      end, EIAM4DJSONParseException));
+    Check('GetUserByEmail, item not an object: EIAM4DJSONParseException', Raises(
+      procedure
+      begin
+        LUsers.GetUserByEmail('mario@example.com');
+      end, EIAM4DJSONParseException));
+
+    // GetClients: one request per client, each with the current token
+    LServer.Respond(
+      function(const ARequestLine: string): TFakeResponse
+      begin
+        if ARequestLine.Contains('/roles') then
+          Result := TFakeResponse.Create(200, '[]')
+        else
+          Result := TFakeResponse.Create(200, '[{"id":"1","clientId":"a"},{"id":"2","clientId":"b"}]');
+      end);
+    LAuth := TStringList.Create;
+    try
+      Check('GetClients: two clients', Length(LUsers.GetClients) = 2);
+      LAuth.Text := LServer.Authorizations;
+      Check('GetClients: the token is read again for each client [' + LAuth.CommaText + ']',
+        (LAuth.Count = 3) and (LAuth[0] <> LAuth[1]) and (LAuth[1] <> LAuth[2]));
+    finally
+      LAuth.Free;
+    end;
+
+    // GetIdentityProviders: one request per page, each with the current token
+    LServer.Respond(
+      function(const ARequestLine: string): TFakeResponse
+      begin
+        Result := ProvidersPage(ARequestLine, 205);
+      end);
+    LAuth := TStringList.Create;
+    try
+      Check('GetIdentityProviders: three pages', Length((TIAM4DKeycloakIdentityProviderManager.Create(
+        TCountingAuthProvider.Create, LServer.URL, 'r') as IIAM4DIdentityProviderManager).GetIdentityProviders) = 205);
+      LAuth.Text := LServer.Authorizations;
+      Check('GetIdentityProviders: the token is read again for each page [' + LAuth.CommaText + ']',
+        (LAuth.Count = 3) and (LAuth[0] <> LAuth[1]) and (LAuth[1] <> LAuth[2]));
+    finally
+      LAuth.Free;
+    end;
 
     // Keycloak's createdTimestamp is in milliseconds
     LUser := TIAM4DUser.Create('luigi', 'luigi@example.com');
@@ -2763,6 +2849,27 @@ begin
         (LBody.GetValue('username') = nil) and (LBody.GetValue<string>('email', 'x') = '') and
         (LBody.GetValue<string>('lastName', 'x') = '') and (LBody.GetValue<string>('firstName', '') = 'Mario') and
         LBody.GetValue<Boolean>('emailVerified', False) and (LBody.GetValue('requiredActions') is TJSONArray));
+    finally
+      LBody.Free;
+    end;
+
+    // Attributes and required actions read by GetUser: a null is no value, never 'null'; a scalar
+    // is one value; an object is no value. Sent back by UpdateUser as arrays of strings
+    LServer.Reply(200, '{"id":"u1","username":"mario","enabled":true,"attributes":{"phone":["123",null],' +
+      '"gone":null,"single":"x","mixed":[1,true,{"a":1},null,"s"],"obj":{"a":1}},' +
+      '"requiredActions":["VERIFY_EMAIL",null,"VERIFY_PROFILE"]}');
+    LUser := LUsers.GetUser('u1');
+    Check('GetUser: null required action dropped, unknown one kept [' +
+      string.Join(',', LUser.OtherRequiredActions) + ']',
+      (Length(LUser.RequiredActions) = 1) and (LUser.RequiredActions[0] = raVerifyEmail) and
+      (Length(LUser.OtherRequiredActions) = 1) and (LUser.OtherRequiredActions[0] = 'VERIFY_PROFILE'));
+    LServer.Reply(204, '');
+    LUsers.UpdateUser(LUser);
+    LBody := TJSONObject.ParseJSONValue(LServer.RequestBody) as TJSONObject;
+    try
+      Check('GetUser + UpdateUser: attributes without null, scalar as one value [' + LServer.RequestBody + ']',
+        Assigned(LBody) and (LBody.GetValue('attributes') is TJSONObject) and
+        (LBody.GetValue('attributes').ToJSON = '{"phone":["123"],"single":["x"],"mixed":["1","true","s"]}'));
     finally
       LBody.Free;
     end;
@@ -3212,6 +3319,302 @@ begin
           TIAM4DHTTPClientConfig.Create(5000, 10000)) as IIAM4DUserManager).GetUsersCount = 3) and
           (LServer.Authorization = 'Bearer other-token');
       end));
+  finally
+    LServer.Free;
+  end;
+end;
+
+// Base URL of the Admin API: the bearer is not sent in clear text beyond the loopback without an opt-in;
+// the realm comes from the last /realms/ of the issuer
+procedure TestAdminBaseURLScheme;
+const
+  CInsecure = 'http://kc.example.com';
+var
+  LServer: TFakeAdminServer;
+  LClient: IIAM4DClient;
+  LProvider: IKeycloakAuthProvider;
+  LURL: string;
+
+  function Accepted(const AFactory: TFunc<IInterface>): Boolean;
+  begin
+    try
+      Result := Assigned(AFactory());
+    except
+      Result := False;
+    end;
+  end;
+
+  function Refused(const AFactory: TFunc<IInterface>): Boolean;
+  begin
+    try
+      AFactory();
+      Result := False;
+    except
+      on E: EIAM4DInvalidConfigurationException do
+        Result := E.Message.Contains('is plain HTTP to a host other than the loopback');
+    end;
+  end;
+
+  // A client whose configuration is published although its discovery failed (connection refused,
+  // or a name that does not resolve)
+  function ClientWithOptIn(AAllowInsecureHTTP: Boolean; const ABaseURL: string = 'http://127.0.0.1:1'): IIAM4DClient;
+  begin
+    Result := TIAM4DKeycloakClient.Create;
+    try
+      (Result as TIAM4DKeycloakClient).Configure(TIAM4DClientConfigBuilder.New
+        .ForClientCredentials(ABaseURL, 'r', 'c', 's')
+        .WithConnectionTimeout(2000)
+        .WithResponseTimeout(2000)
+        .WithAllowInsecureHTTP(AAllowInsecureHTTP)
+        .Config);
+    except
+      on EIAM4DException do;
+    end;
+  end;
+
+begin
+  Writeln('Admin API base URL: plain HTTP, issuer (offline)');
+  Check('static token, http to another host: refused', Refused(
+    function: IInterface
+    begin
+      Result := TIAM4DKeycloakUserManager.Create('t', CInsecure, 'r') as IIAM4DUserManager;
+    end));
+  Check('identity provider manager, http to another host: refused', Refused(
+    function: IInterface
+    begin
+      Result := TIAM4DKeycloakIdentityProviderManager.Create('t', CInsecure + '/', 'r') as IIAM4DIdentityProviderManager;
+    end));
+  Check('async user manager, http to another host: refused', Refused(
+    function: IInterface
+    begin
+      Result := TIAM4DKeycloakUserManagerAsync.Create('t', CInsecure, 'r') as IIAM4DUserManagerAsync;
+    end));
+  Check('async identity provider manager, http to another host: refused', Refused(
+    function: IInterface
+    begin
+      Result := TIAM4DKeycloakIdentityProviderManagerAsync.Create('t', CInsecure, 'r')
+        as IIAM4DIdentityProviderManagerAsync;
+    end));
+  Check('async user manager with AAllowInsecureHTTP: accepted', Accepted(
+    function: IInterface
+    begin
+      Result := TIAM4DKeycloakUserManagerAsync.Create('t', CInsecure, 'r', True) as IIAM4DUserManagerAsync;
+    end));
+  Check('async identity provider manager with AAllowInsecureHTTP: accepted', Accepted(
+    function: IInterface
+    begin
+      Result := TIAM4DKeycloakIdentityProviderManagerAsync.Create('t', CInsecure, 'r', True)
+        as IIAM4DIdentityProviderManagerAsync;
+    end));
+  // In a variable: an object given to a const interface parameter is not released if the constructor raises
+  LProvider := TCountingAuthProvider.Create;
+  Check('custom auth provider, http to another host: refused', Refused(
+    function: IInterface
+    begin
+      Result := TIAM4DKeycloakUserManager.Create(LProvider, CInsecure, 'r') as IIAM4DUserManager;
+    end));
+  for LURL in ['https://kc.example.com', 'http://localhost:8080', 'HTTP://127.0.0.1:8080/auth', 'http://[::1]:8080'] do
+    Check('accepted: ' + LURL, Accepted(
+      function: IInterface
+      begin
+        Result := TIAM4DKeycloakUserManager.Create('t', LURL, 'r') as IIAM4DUserManager;
+      end));
+  Check('static token with an HTTP configuration and AllowInsecureHTTP: accepted', Accepted(
+    function: IInterface
+    begin
+      Result := TIAM4DKeycloakUserManager.Create('t', CInsecure, 'r', TIAM4DHTTPClientConfig.Default, True)
+        as IIAM4DUserManager;
+    end));
+  Check('custom auth provider with AllowInsecureHTTP: accepted', Accepted(
+    function: IInterface
+    begin
+      Result := TIAM4DKeycloakIdentityProviderManager.Create(LProvider, CInsecure, 'r', True)
+        as IIAM4DIdentityProviderManager;
+    end));
+
+  // Through an IAM client: its own opt-in
+  LClient := ClientWithOptIn(False);
+  Check('IAM client without AllowInsecureHTTP, http to another host: refused', Refused(
+    function: IInterface
+    begin
+      Result := TIAM4DKeycloakUserManager.Create(LClient, CInsecure, 'r') as IIAM4DUserManager;
+    end));
+  Check('IAM client without AllowInsecureHTTP, AAllowInsecureHTTP: accepted', Accepted(
+    function: IInterface
+    begin
+      Result := TIAM4DKeycloakUserManager.Create(LClient, CInsecure, 'r', True) as IIAM4DUserManager;
+    end));
+  // The opt-in of the client covers the hosts of its BaseURL and of its issuer: only the first one
+  // after a failed discovery
+  LClient := ClientWithOptIn(True);
+  Check('IAM client with AllowInsecureHTTP, no issuer, another host than its BaseURL: refused', Refused(
+    function: IInterface
+    begin
+      Result := TIAM4DKeycloakUserManager.Create(LClient, CInsecure, 'r') as IIAM4DUserManager;
+    end));
+  // BaseURL in plain HTTP to a host other than the loopback (a KC_HOSTNAME setup: the issuer elsewhere)
+  LClient := ClientWithOptIn(True, 'http://kc-base.invalid:8080');
+  Check('IAM client with AllowInsecureHTTP, base URL on the host of its BaseURL: accepted', Accepted(
+    function: IInterface
+    begin
+      Result := TIAM4DKeycloakUserManager.Create(LClient, 'http://kc-base.invalid:8080', 'r') as IIAM4DUserManager;
+    end));
+  Check('IAM client with AllowInsecureHTTP, host of its BaseURL in another case and port: accepted', Accepted(
+    function: IInterface
+    begin
+      Result := TIAM4DKeycloakIdentityProviderManagerAsync.Create(LClient, 'http://KC-Base.invalid:9090/auth', 'r')
+        as IIAM4DIdentityProviderManagerAsync;
+    end));
+  Check('IAM client with AllowInsecureHTTP, host with the BaseURL host as a prefix: refused', Refused(
+    function: IInterface
+    begin
+      Result := TIAM4DKeycloakUserManager.Create(LClient, 'http://kc-base.invalid.evil.test', 'r')
+        as IIAM4DUserManager;
+    end));
+  Check('IAM client with AllowInsecureHTTP, another host than its BaseURL: refused', Refused(
+    function: IInterface
+    begin
+      Result := TIAM4DKeycloakUserManager.Create(LClient, CInsecure, 'r') as IIAM4DUserManager;
+    end));
+  // An https BaseURL does not cover plain HTTP to its host: the client sends nothing in clear text there
+  LClient := ClientWithOptIn(True, 'https://kc-base.invalid');
+  Check('IAM client with AllowInsecureHTTP, https BaseURL, http to its host: refused', Refused(
+    function: IInterface
+    begin
+      Result := TIAM4DKeycloakUserManager.Create(LClient, 'http://kc-base.invalid', 'r') as IIAM4DUserManager;
+    end));
+  Check('IAM client with AllowInsecureHTTP, https BaseURL, http to its host with AAllowInsecureHTTP: accepted',
+    Accepted(
+    function: IInterface
+    begin
+      Result := TIAM4DKeycloakUserManager.Create(LClient, 'http://kc-base.invalid', 'r', True) as IIAM4DUserManager;
+    end));
+  LClient := ClientWithOptIn(False, 'https://kc-base.invalid');
+  Check('IAM client without AllowInsecureHTTP, http to the host of its BaseURL: refused', Refused(
+    function: IInterface
+    begin
+      Result := TIAM4DKeycloakUserManager.Create(LClient, 'http://kc-base.invalid', 'r') as IIAM4DUserManager;
+    end));
+  LClient := nil;
+
+  // Issuer http://kc.example.com/realms/r, discovery from the local server
+  LServer := TFakeAdminServer.Create;
+  try
+    LServer.Respond(
+      function(const ARequestLine: string): TFakeResponse
+      begin
+        Result := TFakeResponse.Create(200, Format('{"issuer":"%1:s/realms/r","authorization_endpoint":"%0:s/auth",' +
+          '"token_endpoint":"%0:s/token","jwks_uri":"%0:s/certs"}', [LServer.URL, CInsecure]));
+      end);
+    LClient := TIAM4DKeycloakClient.Create;
+    (LClient as TIAM4DKeycloakClient).Configure(TIAM4DClientConfigBuilder.New
+      .ForClientCredentials(LServer.URL, 'r', 'c', 's')
+      .WithConnectionTimeout(5000)
+      .WithResponseTimeout(5000)
+      .WithAllowInsecureHTTP
+      .Config);
+    Check('IAM client with AllowInsecureHTTP, base URL on the host of the issuer: accepted', Accepted(
+      function: IInterface
+      begin
+        Result := TIAM4DKeycloakUserManager.Create(LClient, CInsecure, 'r') as IIAM4DUserManager;
+      end));
+    Check('IAM client with AllowInsecureHTTP, same host in another case and port: accepted', Accepted(
+      function: IInterface
+      begin
+        Result := TIAM4DKeycloakIdentityProviderManager.Create(LClient, 'http://KC.Example.com:8080/auth', 'r')
+          as IIAM4DIdentityProviderManager;
+      end));
+    Check('IAM client with AllowInsecureHTTP, base URL from the issuer: accepted', Accepted(
+      function: IInterface
+      begin
+        Result := TIAM4DKeycloakUserManagerAsync.Create(LClient) as IIAM4DUserManagerAsync;
+      end));
+    Check('IAM client with AllowInsecureHTTP, base URL on another host: refused', Refused(
+      function: IInterface
+      begin
+        Result := TIAM4DKeycloakUserManager.Create(LClient, 'http://other.example.com', 'r') as IIAM4DUserManager;
+      end));
+    Check('IAM client with AllowInsecureHTTP, host with the issuer host as a prefix: refused', Refused(
+      function: IInterface
+      begin
+        Result := TIAM4DKeycloakIdentityProviderManagerAsync.Create(LClient, 'http://kc.example.com.evil.test', 'r')
+          as IIAM4DIdentityProviderManagerAsync;
+      end));
+    Check('IAM client with AllowInsecureHTTP, another host with AAllowInsecureHTTP: accepted', Accepted(
+      function: IInterface
+      begin
+        Result := TIAM4DKeycloakIdentityProviderManagerAsync.Create(LClient, 'http://other.example.com', 'r', True)
+          as IIAM4DIdentityProviderManagerAsync;
+      end));
+    LClient := nil;
+  finally
+    LServer.Free;
+  end;
+
+  // Issuer https://kc-secure.example.com/realms/r: its host is not covered in plain HTTP
+  LServer := TFakeAdminServer.Create;
+  try
+    LServer.Respond(
+      function(const ARequestLine: string): TFakeResponse
+      begin
+        // Endpoints of an https issuer are https too (never called here)
+        Result := TFakeResponse.Create(200, Format('{"issuer":"%0:s",' +
+          '"authorization_endpoint":"%0:s/auth","token_endpoint":"%0:s/token","jwks_uri":"%0:s/certs"}',
+          ['https://kc-secure.example.com/realms/r']));
+      end);
+    LClient := TIAM4DKeycloakClient.Create;
+    (LClient as TIAM4DKeycloakClient).Configure(TIAM4DClientConfigBuilder.New
+      .ForClientCredentials(LServer.URL, 'r', 'c', 's')
+      .WithConnectionTimeout(5000)
+      .WithResponseTimeout(5000)
+      .WithAllowInsecureHTTP
+      .Config);
+    Check('IAM client with AllowInsecureHTTP, https issuer, http to its host: refused', Refused(
+      function: IInterface
+      begin
+        Result := TIAM4DKeycloakUserManager.Create(LClient, 'http://kc-secure.example.com', 'r') as IIAM4DUserManager;
+      end));
+    Check('IAM client with AllowInsecureHTTP, https issuer, base URL from the issuer: accepted', Accepted(
+      function: IInterface
+      begin
+        Result := TIAM4DKeycloakUserManager.Create(LClient) as IIAM4DUserManager;
+      end));
+    LClient := nil;
+  finally
+    LServer.Free;
+  end;
+
+  // Issuer {base}/realms/base/realms/r: base URL with /realms/ in its own path
+  LServer := TFakeAdminServer.Create;
+  try
+    LServer.Respond(
+      function(const ARequestLine: string): TFakeResponse
+      begin
+        if ARequestLine.Contains('/.well-known/openid-configuration') then
+          Result := TFakeResponse.Create(200, Format('{"issuer":"%0:s/realms/base/realms/r",' +
+            '"authorization_endpoint":"%0:s/auth","token_endpoint":"%0:s/token","jwks_uri":"%0:s/certs",' +
+            '"userinfo_endpoint":"%0:s/userinfo","end_session_endpoint":"%0:s/logout"}', [LServer.URL]))
+        else if ARequestLine.Contains('/token') then
+          Result := TFakeResponse.Create(200, '{"access_token":"at","token_type":"Bearer","expires_in":300}')
+        else
+          Result := TFakeResponse.Create(200, '7');
+      end);
+    LClient := TIAM4DKeycloakClient.Create;
+    try
+      (LClient as TIAM4DKeycloakClient).Configure(TIAM4DClientConfigBuilder.New
+        .ForClientCredentials(LServer.URL, 'x', 'c', 's')
+        .WithConnectionTimeout(5000)
+        .WithResponseTimeout(5000)
+        .Config);
+      LClient.AuthenticateClient;
+      Check('issuer with /realms/ in the base URL: the realm after the last one [' + LServer.RequestLine + ']',
+        ((TIAM4DKeycloakUserManager.Create(LClient) as IIAM4DUserManager).GetUsersCount = 7) and
+        LServer.RequestLine.StartsWith('GET /realms/base/admin/realms/r/users/count '));
+    except
+      on E: Exception do
+        Check('issuer with /realms/ in the base URL: ' + E.ClassName + ': ' + E.Message, False);
+    end;
+    LClient := nil;
   finally
     LServer.Free;
   end;
@@ -4223,6 +4626,33 @@ begin
   end;
 end;
 
+function HasDepartment(const AUser: TIAM4DUser): Boolean;
+var
+  LValues: TArray<string>;
+begin
+  LValues := AUser.Attributes['department'];
+  Result := (Length(LValues) = 1) and (LValues[0] = 'Sales');
+end;
+
+// Keycloak 24+: attributes outside the user profile only with an unmanaged attribute policy
+procedure EnableUnmanagedAttributes;
+var
+  LResponse: IHTTPResponse;
+  LProfile: TJSONObject;
+begin
+  LResponse := AdminRequest('GET', '/admin/realms/' + CRealm + '/users/profile');
+  EnsureStatus(LResponse, 'Get user profile');
+  LProfile := TJSONObject.ParseJSONValue(LResponse.ContentAsString) as TJSONObject;
+  try
+    LProfile.RemovePair('unmanagedAttributePolicy').Free;
+    LProfile.AddPair('unmanagedAttributePolicy', 'ENABLED');
+    EnsureStatus(AdminRequest('PUT', '/admin/realms/' + CRealm + '/users/profile', LProfile.ToString),
+      'Enable unmanaged attributes');
+  finally
+    LProfile.Free;
+  end;
+end;
+
 // User manager on names that need encoding (role with a space in the path, email with '+' in the query)
 // and on an operation the service account may not perform
 procedure TestUserManagerIntegration(const AAdminClient: IIAM4DClient);
@@ -4407,6 +4837,40 @@ begin
         LAdminUsers.UpdateUser(LUser);
         LUser := LAdminUsers.GetUser(LID);
         Result := Result and (LUser.LastName = '') and (LUser.FirstName = 'Anna') and LUser.Enabled;
+      finally
+        LAdminUsers.DeleteUser(LID);
+      end;
+    end));
+
+  // UpdateUser sends the fields of the record: an attribute it does not carry stays (no "attributes"
+  // when AllAttributes is empty), and so does one read with GetUser and sent back
+  EnableUnmanagedAttributes;
+  Check('UpdateUser keeps the attributes: read and sent back, or not carried by the record', Safely(
+    function: Boolean
+    var
+      LID: string;
+      LUser, LBare: TIAM4DUser;
+    begin
+      LUser := TIAM4DUser.Create('attr.user', 'attr.user@example.com', 'Attr', 'User');
+      LUser.Enabled := True;
+      LUser.AddAttribute('department', ['Sales']);
+      LID := LAdminUsers.CreateUser(LUser);
+      try
+        LUser := LAdminUsers.GetUser(LID);
+        LUser.FirstName := 'Attr2';
+        LAdminUsers.UpdateUser(LUser);
+        LUser := LAdminUsers.GetUser(LID);
+        Result := (LUser.FirstName = 'Attr2') and HasDepartment(LUser);
+        LBare := Default(TIAM4DUser);
+        LBare.ID := LID;
+        LBare.Email := 'attr.user@example.com';
+        LBare.FirstName := 'Attr3';
+        LBare.LastName := 'User';
+        LBare.Enabled := True;
+        LAdminUsers.UpdateUser(LBare);
+        LUser := LAdminUsers.GetUser(LID);
+        Result := Result and (LUser.FirstName = 'Attr3') and (LUser.Username = 'attr.user') and
+          HasDepartment(LUser);
       finally
         LAdminUsers.DeleteUser(LID);
       end;
@@ -4703,8 +5167,57 @@ begin
   // Keycloak 26.8: the back-channel logout with an offline refresh token ends the offline session too
   Check('offline login again', PasswordLoginClass(LClient, CUsername, CUserPassword) = nil);
   Check('one offline session before the logout', OfflineSessionCount(LUserID, LClientUUID) = 1);
+  // Documented limit: /users/{id}/sessions lists the regular sessions only, so RevokeUserSession does
+  // not find an offline one (another ID) and leaves it
+  Check('GetUserSessions and RevokeUserSession: the offline session is not among them', Safely(
+    function: Boolean
+    var
+      LResponse: IHTTPResponse;
+      LSessions: TJSONValue;
+      LOfflineID: string;
+    begin
+      LResponse := AdminRequest('GET', '/admin/realms/' + CRealm + '/users/' + LUserID + '/offline-sessions/' +
+        LClientUUID);
+      LSessions := TJSONObject.ParseJSONValue(LResponse.ContentAsString);
+      try
+        LOfflineID := ((LSessions as TJSONArray).Items[0] as TJSONObject).GetValue<string>('id');
+      finally
+        LSessions.Free;
+      end;
+      Result := True;
+      for var LSession in LAdminUsers.GetUserSessions(LUserID) do
+        Result := Result and (LSession.SessionID <> LOfflineID);
+      Result := Result and Raises(
+        procedure
+        begin
+          LAdminUsers.RevokeUserSession(LUserID, LOfflineID);
+        end, EIAM4DHTTPNotFoundException) and (OfflineSessionCount(LUserID, LClientUUID) = 1);
+    end));
   LClient.Logout;
   Check('no offline session left after the logout', OfflineSessionCount(LUserID, LClientUUID) = 0);
+
+  // RevokeUserConsent (clientId) ends the offline sessions of the client: the offline refresh token is
+  // refused afterwards (Keycloak 26.8)
+  Check('offline login before RevokeUserConsent', PasswordLoginClass(LClient, CUsername, CUserPassword) = nil);
+  Check('one offline session before RevokeUserConsent', OfflineSessionCount(LUserID, LClientUUID) = 1);
+  Check('RevokeUserConsent', Safely(
+    function: Boolean
+    begin
+      LAdminUsers.RevokeUserConsent(LUserID, CPasswordClientID);
+      Result := True;
+    end));
+  Check('no offline session left after RevokeUserConsent', OfflineSessionCount(LUserID, LClientUUID) = 0);
+  Check('offline refresh token refused after RevokeUserConsent', Raises(
+    procedure
+    begin
+      LClient.InvalidateAccessToken(LClient.GetAccessToken);
+      LClient.GetAccessToken;
+    end, EIAM4DException) and not LClient.IsAuthenticated);
+  Check('RevokeUserConsent again, nothing to revoke: EIAM4DHTTPNotFoundException', Raises(
+    procedure
+    begin
+      LAdminUsers.RevokeUserConsent(LUserID, CPasswordClientID);
+    end, EIAM4DHTTPNotFoundException));
 end;
 
 // prompt=none through the local callback server: without a Keycloak session the login fails at
@@ -5143,6 +5656,7 @@ begin
     TestGroupRequests;
     TestUserManagerPayloads;
     TestAliasAndTokenProvider;
+    TestAdminBaseURLScheme;
     TestNewAdminRequests;
     TestValidatorThreads;
 

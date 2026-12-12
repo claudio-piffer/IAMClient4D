@@ -1,5 +1,7 @@
 # Keycloak for the samples (Docker)
 
+**English** | [Italiano](README.it.md)
+
 One local Keycloak for every sample of IAMClient4D: realm `iamclient4d` with all the clients, redirect URIs and test users the samples expect, the SPID and CIE ID extensions, and, on request, a SPID demo identity provider, a CIE simulator and an HTTPS gateway. Local development only: plain HTTP on `127.0.0.1`, development mode, test users with known passwords.
 
 The integration tests have their own throwaway Keycloak (`tests/IdentityProvider/docker`, in-memory database, realm `iam4d-sample`) built from the same image: see [tests/IdentityProvider](../tests/IdentityProvider/README.md).
@@ -47,15 +49,15 @@ Optional settings go in `.env` next to `docker-compose.yml`: copy `.env.example`
 
 The ports of Keycloak and of the simulators are published on `127.0.0.1` only. The gateway is published on every interface, for a phone or another machine on the LAN: set `DOMAIN_NAME` in `.env` to the host name or IP address they use.
 
-With `tls` Keycloak publishes `https://DOMAIN_NAME:GATEWAY_PORT/auth` as its URL, so the issuer becomes `https://DOMAIN_NAME:GATEWAY_PORT/auth/realms/iamclient4d`: point every sample at that URL (DMVC: `IAM4D_ISSUER`, with `IAM4D_ALLOW_SELF_SIGNED=true`). The gateway generates a self-signed certificate at its first start (`config/nginx/ssl/certs/`, EC P-256, valid 825 days, names `localhost`, `127.0.0.1` and `DOMAIN_NAME`) and prints its SHA-256 fingerprint in its log.
+With `tls` Keycloak publishes `https://DOMAIN_NAME:GATEWAY_PORT/auth` as its URL, so the issuer becomes `https://DOMAIN_NAME:GATEWAY_PORT/auth/realms/iamclient4d`: point every sample at that URL (DMVC: `IAM4D_ISSUER`, with `IAM4D_ALLOW_SELF_SIGNED=true`; VCL KeycloakClient: the base URL of the form, with `ACCEPT_SELF_SIGNED_CERTIFICATE = True` in `IAMClient.MainForm.pas`). The samples refuse a self-signed certificate by default. The gateway generates a self-signed certificate at its first start (`config/nginx/ssl/certs/`, EC P-256, valid 825 days, names `localhost`, `127.0.0.1` and `DOMAIN_NAME`) and prints its SHA-256 fingerprint in its log.
 
 ## Realm `iamclient4d`
 
 | Client | Type | Used by |
 |--------|------|---------|
-| `iam4d-sample-app` | public, authorization code with PKCE S256; redirect URIs `http://localhost/oauth2callback` and `http://127.0.0.1/oauth2callback` (any port, RFC 8252) and `it.iam4d.identitybrokering:/oauth2callback`; scope `kc-admin-api` (Admin REST API audience) and audience `api-server` | VCL KeycloakClient, VCL and FMX IdentityBrokering |
+| `iam4d-sample-app` | public, authorization code with PKCE S256; redirect URIs `http://localhost/oauth2callback` and `http://127.0.0.1/oauth2callback` (any port, RFC 8252) and `it.iam4d.identitybrokering:/oauth2callback`; scope `kc-admin-api` (Admin REST API audience), audience `api-server` and claim `fiscal_code` (user attribute `fiscalNumber`, set by SPID and CIE; ID token and UserInfo, not the access token) | VCL KeycloakClient, VCL and FMX IdentityBrokering |
 | `iam4d-sample-unigui` | public, authorization code with PKCE; redirect URIs `http://localhost:8077/?oauthcallback=keycloak` and `http://localhost:8077/*` | uniGUI KeycloakWebApp |
-| `iam4d-sample-service` | confidential, client credentials only, secret `iam4d-test-only-secret`; its service account has `calculator-user`; audience `api-server` | VCL KeycloakClient (Client Credentials tab), DMVC servers |
+| `iam4d-sample-service` | confidential, client credentials only, secret `iam4d-test-only-secret`; its service account has `calculator-user`; audience `api-server` | VCL KeycloakClient (Client Credentials tab); the DMVC calculator refuses its tokens (no person: `403`) |
 | `calculator-web` | confidential, authorization code with PKCE S256, secret `calculator-web-test-only-secret`; redirect URI `http://localhost:8092/auth/callback`, post-logout redirect URI `http://localhost:8092/`; audience `api-server` | DMVC Calculator web client |
 | `api-server` | confidential, no flow: the audience of the DMVC servers, owner of the client roles `calculator-user` and `calculator-advanced` | DMVC servers |
 
@@ -75,7 +77,7 @@ The client secrets and passwords above are sample values, public with the reposi
 | [VCL IdentityBrokering](../samples/VCL/IdentityBrokering/README.md) | `start.cmd brokering` | `iam4d-sample-app`, `demo`; SPID `spid-test` (`ada` / `password123`), CIE provider created from the sample (`marcopolo` / `password123`); other providers saved from the sample or with `identity-providers/*.ps1` |
 | [FMX IdentityBrokering](../samples/FMX/IdentityBrokering/README.md) | `samples/FMX/IdentityBrokering/keycloak.cmd` (`start.cmd brokering`, then `adb reverse` of 18180, 18443, 18444) | as the VCL version, redirect URI `it.iam4d.identitybrokering:/oauth2callback` |
 | [uniGUI KeycloakWebApp](../samples/uniGUI/KeycloakWebApp) | `start.cmd` (`brokering` for SPID and CIE on the Keycloak page) | `iam4d-sample-unigui` on `http://localhost:8077`, `demo` |
-| [DMVC ScientificCalculator](../samples/DMVC/ScientificCalculator/README.md) servers | `start.cmd` | issuer `http://localhost:18180/auth/realms/iamclient4d`, audience `api-server`, roles `calculator-user` / `calculator-advanced`; tokens from `iam4d-sample-service`, `student`, `scientist` |
+| [DMVC ScientificCalculator](../samples/DMVC/ScientificCalculator/README.md) servers | `start.cmd` | issuer `http://localhost:18180/auth/realms/iamclient4d`, audience `api-server`, roles `calculator-user` / `calculator-advanced`; tokens of `student`, `scientist` |
 | DMVC ScientificCalculator web client | `start.cmd` | `calculator-web` (`CALC_WEB_CLIENT_SECRET=calculator-web-test-only-secret`), `student`, `scientist` |
 | DMVC SwaggerAPIVersioning | `start.cmd` | issuer and audience as the calculator servers |
 
@@ -86,7 +88,7 @@ The Keycloak image (`keycloak/Dockerfile`) adds the SPID extension of [italia/sp
 The profile runs two containers of [italia/spid-saml-check](https://github.com/italia/spid-saml-check) 2.2.5, the AgID SPID test suite (image `italia/spid-saml-check`, used unmodified; the scripts in `spid-saml-check/` configure it at start):
 
 - **SPID demo identity provider** (`spid-saml-check`, `http://localhost:18443/demo`). The realm has the SPID provider `spid-test` bound to it, with the mappers `fiscalNumber`, `email`, `name` and `familyName`; the realm user profile declares `fiscalNumber`. Users: `http://localhost:18443/demo/users`, e.g. `ada` / `password123`. At start the container trusts its new signing certificate on `spid-test` and registers the SPID SP metadata of the realm; then it registers it again whenever it changes (e.g. a SPID provider saved from a sample).
-- **CIE simulator** (`cie-simulator`, `http://localhost:18444/demo`): the same tool relabelled *Simulatore CIE* (text only), with the request checks of the SPID profile off. It is not CIE ID and does not check the CIE rules. The realm has no CIE provider: the samples create it (*Local test (CIE simulator)*, metadata `http://cie-simulator:18444/demo/metadata.xml`, the name Keycloak reaches in Docker); a few seconds later the simulator has registered its SP metadata. Users as above, level 3, e.g. `marcopolo` / `password123`, within 60 seconds. CIE ID returns no email: Keycloak asks for it at the first login.
+- **CIE simulator** (`cie-simulator`, `http://localhost:18444/demo`): the same tool relabelled *Simulatore CIE* (text only), with the request checks of the SPID profile off. It is not CIE ID and does not check the CIE rules. The realm has no CIE provider: the samples create it (*Local test (CIE simulator)*, metadata `http://cie-simulator:18444/demo/metadata.xml`, the name Keycloak reaches in Docker); a few seconds later the simulator has registered its SP metadata. Users as above, level 3, e.g. `marcopolo` / `password123`; the login page gives up after 60 seconds. CIE ID returns no email: Keycloak asks for it at the first login.
 
 The real SPID and CIE identity servers accept only service providers registered with AgID or the Ministry of the Interior: with this Keycloak their login page opens, but the login cannot complete.
 

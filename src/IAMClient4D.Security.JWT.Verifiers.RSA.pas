@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Security.JWT.Verifiers.RSA.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -29,7 +29,6 @@ uses
   System.SysUtils,
   System.Classes,
   System.JSON,
-  System.NetEncoding,
   System.Hash,
   IAMClient4D.Common.SecureMemory,
   IAMClient4D.Security.Core,
@@ -44,7 +43,8 @@ type
   /// Algorithms: RS256 (SHA-256), RS384 (SHA-384), RS512 (SHA-512).
   /// Padding: EMSA-PKCS1-v1_5 encoding scheme (RFC 3447).
   /// Crypto provider: Configurable (default: LockBox3).
-  /// Key format: JWK with 'n' (modulus) and 'e' (exponent) parameters in Base64URL;
+  /// Key format: JWK with kty 'RSA', 'n' (modulus) and 'e' (exponent) in canonical base64url
+  /// (TIAM4DJWKReader: no padding, no other alphabet);
   /// keys failing TIAM4DRSAPublicKey.IsValid are rejected, leading zero bytes of 'n' ignored.
   /// Signature: exactly k bytes (modulus size). Algorithm names are case-sensitive.
   /// Thread-safety: stateless, safe for concurrent use when the crypto provider is.
@@ -53,11 +53,6 @@ type
   TRSAJWTSignatureVerifier = class(TInterfacedObject, IIAM4DJWTSignatureVerifier)
   private
     FCryptoProvider: IIAM4DCryptoProvider;
-
-    function Base64URLDecode(const AInput: string): TBytes;
-
-    function ExtractRSAPublicKeyBytes(const APublicKeyJWK: TJSONObject;
-      out AModulus, AExponent: TBytes): Boolean;
 
     function EMSA_PKCS1_v1_5_Encode(const AMessage: TBytes; const AAlg: string;
       AEmLen: Integer): TBytes;
@@ -114,53 +109,6 @@ destructor TRSAJWTSignatureVerifier.Destroy;
 begin
   FCryptoProvider := nil;
   inherited;
-end;
-
-function TRSAJWTSignatureVerifier.Base64URLDecode(const AInput: string): TBytes;
-var
-  LBase64: string;
-  LPadding: Integer;
-begin
-  LBase64 := AInput.Replace('-', '+').Replace('_', '/');
-
-  LPadding := Length(LBase64) mod 4;
-  if LPadding > 0 then
-    LBase64 := LBase64 + StringOfChar('=', 4 - LPadding);
-
-  Result := TNetEncoding.Base64.DecodeStringToBytes(LBase64);
-end;
-
-function TRSAJWTSignatureVerifier.ExtractRSAPublicKeyBytes(
-  const APublicKeyJWK: TJSONObject;
-  out AModulus, AExponent: TBytes): Boolean;
-var
-  LN, LE: TJSONValue;
-begin
-  Result := False;
-  SetLength(AModulus, 0);
-  SetLength(AExponent, 0);
-
-  try
-    LN := APublicKeyJWK.GetValue('n');
-    if not Assigned(LN) then
-      Exit;
-
-    LE := APublicKeyJWK.GetValue('e');
-    if not Assigned(LE) then
-      Exit;
-
-    AModulus := Base64URLDecode(LN.Value);
-    AExponent := Base64URLDecode(LE.Value);
-
-    if (Length(AModulus) = 0) or (Length(AExponent) = 0) then
-      Exit;
-
-    Result := True;
-  except
-    SetLength(AModulus, 0);
-    SetLength(AExponent, 0);
-    Result := False;
-  end;
 end;
 
 function TRSAJWTSignatureVerifier.ComputeHash(const AMessage: TBytes; const AAlg: string): TBytes;
@@ -314,8 +262,7 @@ begin
     if not ((AAlg = 'RS256') or (AAlg = 'RS384') or (AAlg = 'RS512')) then
       Exit;
 
-    if not ExtractRSAPublicKeyBytes(APublicKeyJWK, LModulus, LExponent) or
-       not TIAM4DRSAPublicKey.IsValid(LModulus, LExponent) then
+    if not TIAM4DJWKReader.TryGetRSAPublicKey(APublicKeyJWK, LModulus, LExponent) then
       Exit;
 
     // k excludes leading zero bytes of n (e.g. a sign byte)

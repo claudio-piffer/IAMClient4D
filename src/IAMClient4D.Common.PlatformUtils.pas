@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Common.PlatformUtils.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -72,8 +72,20 @@ type
     /// Process-wide: assign it before the first flow starts. The scheme check of OpenURL runs first
     /// (only http and https reach it); it runs on the thread calling OpenURL, and an
     /// exception raised by it makes OpenURL return False. Reading and assigning it is thread-safe.
+    /// The Keycloak client calls it holding none of its locks (StartAuthorizationFlowAsync): it may
+    /// wait for the main thread (FMX on Android and iOS) and call the client.
     /// </remarks>
     class property OpenURLHandler: TIAM4DOpenURLHandler read GetOpenURLHandler write SetOpenURLHandler;
+
+    /// <summary>
+    /// Assigns ANew to OpenURLHandler only if it still holds AExpected (the same reference); True if assigned
+    /// </summary>
+    /// <remarks>
+    /// Atomic against the other reads and assignments of OpenURLHandler: a component that installed its
+    /// own handler puts back the previous one without overwriting a handler assigned after it.
+    /// False after the finalization of the unit.
+    /// </remarks>
+    class function ReplaceOpenURLHandler(const AExpected, ANew: TIAM4DOpenURLHandler): Boolean; static;
 
     /// <summary>
     /// Brings the app back to the user after the browser: flashes its taskbar button or takes the foreground
@@ -85,6 +97,17 @@ type
     /// flashes. Never raises: it must not break the login.
     /// </remarks>
     class procedure ActivateApplication(const AMode: TIAM4DAppActivation);
+
+    /// <summary>
+    /// Milliseconds of a monotonic clock that also counts the time the system sleeps: for internal
+    /// intervals (cache TTL, refresh intervals, LRU). Not changed by the system time; not related to it
+    /// </summary>
+    /// <remarks>
+    /// Thread-safe. Windows: GetTickCount64 (interrupt time); Linux and Android: CLOCK_BOOTTIME;
+    /// macOS and iOS: mach_continuous_time. Not TStopwatch: CLOCK_MONOTONIC and mach_absolute_time
+    /// stop while the system is suspended, so a TTL would outlast it.
+    /// </remarks>
+    class function MonotonicMilliseconds: Int64; static;
   end;
 
 implementation
@@ -92,6 +115,8 @@ implementation
 uses
   System.SysUtils
   , System.SyncObjs
+  , System.Classes
+  , IAMClient4D.Common.UnitGate
 
   {$IFDEF MSWINDOWS}
   , Winapi.Windows
@@ -99,6 +124,8 @@ uses
   {$ENDIF}
 
   {$IFDEF MACOS}
+  , Posix.Base
+  , Macapi.Mach
   {$IFNDEF IOS}
   , Posix.Stdlib
   {$ELSE}
@@ -113,6 +140,10 @@ uses
   , Posix.Stdlib  
   {$ENDIF}
 
+  {$IF Defined(POSIX) and not Defined(MACOS)}
+  , Posix.Time
+  {$ENDIF}
+
   {$IFDEF ANDROID}
   , Androidapi.JNI.GraphicsContentViewText
   , Androidapi.JNI.Net
@@ -123,6 +154,19 @@ uses
 
 var
   GOpenURLHandlerLock: TCriticalSection;
+  // Gate of GOpenURLHandlerLock and FOpenURLHandler, open from the initialization to the finalization
+  GGate: TIAM4DUnitGate;
+
+{$IFDEF MACOS}
+// mach_absolute_time, plus the time asleep (macOS 10.12, iOS 10); same timebase
+function mach_continuous_time: UInt64; cdecl; external libc name _PU + 'mach_continuous_time';
+{$ENDIF}
+
+{$IF Defined(POSIX) and not Defined(MACOS)}
+const
+  // linux/time.h: CLOCK_MONOTONIC plus the time suspended (Linux and Android)
+  CLOCK_BOOTTIME = 7;
+{$ENDIF}
 
 {$IFDEF MSWINDOWS}
 type
@@ -235,21 +279,63 @@ end;
 
 class function TIAM4DPlatformUtils.GetOpenURLHandler: TIAM4DOpenURLHandler;
 begin
-  GOpenURLHandlerLock.Acquire;
+  // After the finalization: no handler
+  if not GGate.Enter then
+    Exit(nil);
   try
-    Result := FOpenURLHandler;
+    GOpenURLHandlerLock.Acquire;
+    try
+      Result := FOpenURLHandler;
+    finally
+      GOpenURLHandlerLock.Release;
+    end;
   finally
-    GOpenURLHandlerLock.Release;
+    GGate.Leave;
   end;
 end;
 
 class procedure TIAM4DPlatformUtils.SetOpenURLHandler(const AValue: TIAM4DOpenURLHandler);
+var
+  LReplaced: TIAM4DOpenURLHandler; // released after the gate: it may hold objects of the user
 begin
-  GOpenURLHandlerLock.Acquire;
+  if not GGate.Enter then
+    Exit;
   try
-    FOpenURLHandler := AValue;
+    GOpenURLHandlerLock.Acquire;
+    try
+      LReplaced := FOpenURLHandler;
+      FOpenURLHandler := AValue;
+    finally
+      GOpenURLHandlerLock.Release;
+    end;
   finally
-    GOpenURLHandlerLock.Release;
+    GGate.Leave;
+  end;
+end;
+
+class function TIAM4DPlatformUtils.ReplaceOpenURLHandler(const AExpected,
+  ANew: TIAM4DOpenURLHandler): Boolean;
+var
+  LReplaced: TIAM4DOpenURLHandler; // released after the gate: it may hold objects of the user
+begin
+  Result := False;
+  if not GGate.Enter then
+    Exit;
+  try
+    GOpenURLHandlerLock.Acquire;
+    try
+      // Anonymous methods are interfaces: same reference, same handler
+      if PPointer(@FOpenURLHandler)^ = PPointer(@AExpected)^ then
+      begin
+        LReplaced := FOpenURLHandler;
+        FOpenURLHandler := ANew;
+        Result := True;
+      end;
+    finally
+      GOpenURLHandlerLock.Release;
+    end;
+  finally
+    GGate.Leave;
   end;
 end;
 
@@ -367,10 +453,38 @@ begin
   {$ENDIF}
 end;
 
+class function TIAM4DPlatformUtils.MonotonicMilliseconds: Int64;
+{$IF Defined(MSWINDOWS)}
+begin
+  // Interrupt time: counts sleep and hibernation
+  Result := Int64(TThread.GetTickCount64);
+end;
+{$ELSEIF Defined(MACOS)}
+begin
+  Result := Int64(AbsoluteToNanoseconds(mach_continuous_time) div 1000000);
+end;
+{$ELSE}
+var
+  LTime: timespec;
+begin
+  clock_gettime(CLOCK_BOOTTIME, @LTime);
+  Result := Int64(LTime.tv_sec) * 1000 + LTime.tv_nsec div 1000000;
+end;
+{$ENDIF}
+
 initialization
   GOpenURLHandlerLock := TCriticalSection.Create;
+  GGate.Open;
 
 finalization
-  FreeAndNil(GOpenURLHandlerLock);
+  // A thread that comes later finds the gate closed; one that does not leave it keeps the lock and
+  // the handler (the RTL then releases only the variable)
+  if GGate.Close then
+  begin
+    TIAM4DPlatformUtils.FOpenURLHandler := nil;
+    FreeAndNil(GOpenURLHandlerLock);
+  end
+  else
+    TIAM4DUnitGate.Keep(TIAM4DPlatformUtils.FOpenURLHandler);
 
 end.

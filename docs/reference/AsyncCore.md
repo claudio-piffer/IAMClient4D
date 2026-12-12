@@ -1,8 +1,10 @@
 # Async.Core
 
-Unit `Async.Core` (`src/Async.Core.pas`): promises and operations over the RTL thread pool, with callbacks on the main thread or on the completing thread, cancellation, waits with timeouts, combinators, retry, timeouts and delays. IAMClient4D uses it for every `*Async` method (they return `IAsyncPromise<T>` or `IAsyncVoidPromise`: see [Core.md](Core.md)); it depends only on the RTL and can be used alone. Changes from 2.x: [MIGRATION_3.0.md, section 7](../MIGRATION_3.0.md#7-asynccore).
+**English** | [Italiano](AsyncCore.it.md)
 
-The enumerations are scoped (`{$SCOPEDENUMS ON}`): write `TAsyncCallbackDispatchMode.dmInline`, `TAsyncOperationState.Completed`.
+The `Async.Core` unit (`src/Async.Core.pas`) provides promises and asynchronous operations built on the RTL thread pool. It supports callbacks on either the main thread or the thread that completes an operation, as well as cancellation, waits with timeouts, combinators, retries, timeouts and delays. IAMClient4D uses it for all its `*Async` methods, which return either `IAsyncPromise<T>` or `IAsyncVoidPromise` (see [Core.md](Core.md)). Async.Core depends only on the RTL, so you can also use it independently of IAMClient4D. For changes since 2.x, see [MIGRATION_3.1.md, section 7](../MIGRATION_3.1.md#7-asynccore).
+
+The enumerations are scoped (`{$SCOPEDENUMS ON}`), so their values must be qualified, as in `TAsyncCallbackDispatchMode.dmInline` and `TAsyncOperationState.Completed`.
 
 ## Contents
 
@@ -23,17 +25,17 @@ The enumerations are scoped (`{$SCOPEDENUMS ON}`): write `TAsyncCallbackDispatch
 
 ## Starting a task
 
-`TAsyncCore` (sealed, class methods only) is the entry point.
+`TAsyncCore` is the entry point for the library. It is a sealed class that exposes only class methods.
 
 | Method | Description |
 |--------|-------------|
-| `New<T>(ATask): IAsyncPromise<T>` | Promise for a function task; nothing runs until `Run` |
-| `New(ATask): IAsyncVoidPromise` | Promise for a procedure task |
-| `FromOperation<T>(AOperation): IAsyncPromise<T>` | Promise over an operation completed elsewhere (see [Completion sources](#completion-sources)). `nil` raises `EArgumentNilException` |
-| `Run<T>(OnAsyncTask, OnSuccess = nil, OnError = nil, OnFinally = nil, ADispatchMode = dmSynchronize): IAsyncOperation<T>` | Starts at once, callbacks as parameters |
-| `Run(OnAsyncTask, OnSuccess = nil, OnError = nil, OnFinally = nil, ADispatchMode = dmSynchronize): IAsyncOperation` | Same, procedure task |
+| `New<T>(ATask): IAsyncPromise<T>` | Creates a promise for a function task. Execution starts only when `Run` is called |
+| `New(ATask): IAsyncVoidPromise` | Creates a promise for a procedure task |
+| `FromOperation<T>(AOperation): IAsyncPromise<T>` | Wraps an operation completed elsewhere in a promise (see [Completion sources](#completion-sources)). Passing `nil` raises `EArgumentNilException` |
+| `Run<T>(OnAsyncTask, OnSuccess = nil, OnError = nil, OnFinally = nil, ADispatchMode = dmSynchronize): IAsyncOperation<T>` | Starts a function task immediately, with callbacks supplied as parameters |
+| `Run(OnAsyncTask, OnSuccess = nil, OnError = nil, OnFinally = nil, ADispatchMode = dmSynchronize): IAsyncOperation` | Starts a procedure task immediately, with callbacks supplied as parameters |
 
-The task runs on the RTL thread pool (`TTask.Run`) and receives its own operation, to check for cancellation:
+Tasks run on the RTL thread pool through `TTask.Run`, using `TThreadPool.Default` or `TAsyncCore.ThreadPool` if one has been configured (see [Running in a DLL](#running-in-a-dll)). Each task receives its own operation, which it can use to check whether cancellation has been requested:
 
 | Type | Signature |
 |------|-----------|
@@ -49,17 +51,17 @@ The task runs on the RTL thread pool (`TTask.Run`) and receives its own operatio
 
 ## Promises
 
-`IAsyncPromise<T>` and `IAsyncVoidPromise`: configure, then `Run`.
+Both `IAsyncPromise<T>` and `IAsyncVoidPromise` let you configure callbacks before starting the task with `Run`.
 
 | Method | Description |
 |--------|-------------|
-| `OnSuccess(ACallback)` | Called with the result (`IAsyncVoidPromise`: without) |
-| `OnError(ACallback)` | Called with the exception when the task faults |
-| `OnFinally(ACallback)` | Called after every outcome: success, fault, cancellation |
-| `DispatchMode(AMode)` | Thread of all the callbacks; default `dmSynchronize` |
-| `Run` | Starts the task; returns `IAsyncOperation<T>` (`IAsyncVoidPromise`: `IAsyncOperation`) |
+| `OnSuccess(ACallback)` | Invoked with the result on success (without a result for `IAsyncVoidPromise`) |
+| `OnError(ACallback)` | Invoked with the exception if the task fails |
+| `OnFinally(ACallback)` | Invoked after every outcome: success, failure or cancellation |
+| `DispatchMode(AMode)` | Controls how all callbacks are dispatched. Defaults to `dmSynchronize` |
+| `Run` | Starts the task and returns `IAsyncOperation<T>` (or `IAsyncOperation` for `IAsyncVoidPromise`) |
 
-Each `On*` keeps one callback: a second call replaces the first. Every `Run` starts a new task. `Run` without a task raises `EArgumentNilException`.
+Each `On*` method stores a single callback. Calling the same method again replaces the previous callback. Every call to `Run` starts a new task; calling it without a task raises `EArgumentNilException`.
 
 <!-- snippet ver=3.0 kind=body ctx=async,ui -->
 ```delphi
@@ -98,7 +100,7 @@ LOperation.Cancel;
 
 ## Callback order
 
-For a task started with `Run` or `New`:
+For tasks started with `Run` or `New`, the callback sequence depends on the outcome of the operation:
 
 | Outcome | Order |
 |---------|-------|
@@ -106,26 +108,28 @@ For a task started with `Run` or `New`:
 | Faulted | `OnError` (or `OnUnhandledError`), `OnCompletion` callbacks, waiters released, `OnFinally` |
 | Cancelled | `OnCompletion` callbacks, waiters released, `OnFinally`. Neither `OnSuccess` nor `OnError` |
 
-`OnCancelled` handlers run when `Cancel` is called, not when the state becomes Cancelled. A wait (`WaitForResult`, `WaitForCompletion`) can return before `OnFinally` has run, and, with `dmQueue`, before the queued callbacks have run.
+The `OnCancelled` handlers run in response to a call to `Cancel`, rather than when the operation reaches the Cancelled state. `WaitForResult` and `WaitForCompletion` may return before `OnFinally` has run. With `dmQueue`, they may also return before the queued callbacks have been executed.
 
 ## Dispatch modes
 
-`TAsyncCallbackDispatchMode`:
+`TAsyncCallbackDispatchMode` determines where and how callbacks are executed:
 
 | Mode | How | On the main thread |
 |------|-----|--------------------|
-| `dmSynchronize` (default) | `TThread.Synchronize`: the completing thread waits until the main thread has run the callback | Runs at once, inside the call that ends the operation (e.g. `Cancel` on a `WhenAll` result) |
-| `dmQueue` | `TThread.ForceQueue`: queued to the main thread, the completing thread does not wait | Always queued, run at the next turn of the message loop: never inside `Cancel`, `TrySetResult` or `OnCompletion` |
-| `dmInline` | Runs on the thread that completes the operation: a pool thread, or the thread that calls `Cancel` or `TrySetResult` | No main thread involved |
+| `dmSynchronize` (default) | Uses `TThread.Synchronize`. The completing thread waits until the main thread has executed the callback | Executes immediately within the call that ends the operation, for example `Cancel` on the result of `WhenAll` |
+| `dmQueue` | Uses `TThread.ForceQueue` to queue the callback on the main thread without blocking the completing thread | Always queued for the next iteration of the message loop, never executed inside `Cancel`, `TrySetResult` or `OnCompletion` |
+| `dmInline` | Executes on the thread that completes the operation, whether it is a pool thread or the thread calling `Cancel` or `TrySetResult` | Does not require the main thread |
 
-What to use:
+Choosing a dispatch mode depends on the type of application:
 
 | Application | Mode | Notes |
 |-------------|------|-------|
-| VCL, FMX | `dmSynchronize` or `dmQueue` | Callbacks may touch the UI. `dmQueue` does not hold pool threads while the UI is busy |
-| Console, service, DMVC server, other code without a message loop | `dmInline` | Callbacks must be thread-safe and must not touch a UI |
+| VCL, FMX | `dmSynchronize` or `dmQueue` | Callbacks can access the UI. With `dmQueue`, pool threads do not have to wait while the UI is busy |
+| Console, service, DMVC server, other code without a message loop | `dmInline` | Callbacks must be thread-safe and must not access the UI |
 
-Without a message loop, a `dmSynchronize` callback blocks its pool thread and a `dmQueue` callback never runs, unless the main thread calls `CheckSynchronize` or waits with `WaitForCompletion`/`WaitForResult` (which serve the queue). A `dmQueue` callback queued when the main thread no longer serves the queue (e.g. a `Cancel` during shutdown, in the `OnDestroy` of the main form or in a `finalization` section) never runs: end the operations while the message loop runs (e.g. in `OnClose`).
+In applications without a message loop, a `dmSynchronize` callback blocks its pool thread, whereas a `dmQueue` callback is never executed unless the main thread processes the queue. The main thread can do this by calling `CheckSynchronize` or by waiting with `WaitForCompletion` or `WaitForResult`, both of which process the queue.
+
+A callback queued with `dmQueue` after the main thread has stopped processing the queue will never run. This can happen when calling `Cancel` during shutdown, in the main form's `OnDestroy` handler or in a `finalization` section. Complete or cancel outstanding operations while the message loop is still running, for example in `OnClose`.
 
 <!-- snippet ver=3.0 kind=body ctx=async -->
 ```delphi
@@ -150,27 +154,27 @@ end;
 
 ## Operations
 
-`IAsyncOperation`, returned by `Run` and by the other `TAsyncCore` methods. All members are thread-safe.
+`Run` and the other `TAsyncCore` methods return an `IAsyncOperation`. All members of this interface are thread-safe.
 
 | Member | Description |
 |--------|-------------|
-| `Cancel` | Requests cancellation (see [Cancellation](#cancellation)). No effect on a final operation or a second time |
+| `Cancel` | Requests cancellation (see [Cancellation](#cancellation)). Has no effect if the operation is already in a terminal state or cancellation has already been requested |
 | `IsCancellationRequested: Boolean` | |
-| `OnCancelled(ACallback)` | Several handlers allowed, dispatched with the mode of the operation. Already cancelled: dispatched at once. Already final without cancellation: never runs |
-| `OnCompletion(ACallback)` | Called once the operation is final, whatever the outcome; already final: dispatched at once. Mode of the operation |
+| `OnCancelled(ACallback)` | Supports multiple handlers, using the operation's dispatch mode. If cancellation has already been requested, the handler is dispatched immediately. If the operation is already final without cancellation, the handler never runs |
+| `OnCompletion(ACallback)` | Invoked once the operation reaches a terminal state, regardless of the outcome, using its dispatch mode. If it is already final, the handler is dispatched immediately |
 | `WaitForCompletion(ATimeout = INFINITE, ARaiseOnError = False): TAsyncOperationState` | See [Waiting](#waiting) |
 | `State` / `GetState` | `TAsyncOperationState` |
 
-`IAsyncOperation<T>` adds:
+`IAsyncOperation<T>` extends the interface with methods for accessing the result and exception:
 
 | Member | Description |
 |--------|-------------|
 | `WaitForResult(ATimeout = INFINITE): T` | See [Waiting](#waiting) |
-| `TryWaitForResult(ATimeout; out AResult): Boolean` | Waits up to `ATimeout`; `False` when still running, faulted or cancelled. Never raises |
-| `TryGetResult(out AResult): Boolean` | No wait; `True` only when Completed |
-| `GetException: Exception` | A copy owned by the caller (free it), or `nil` when not faulted |
+| `TryWaitForResult(ATimeout; out AResult): Boolean` | Waits up to `ATimeout`. Returns `False` if the operation is still running, has failed or has been cancelled. Never raises an exception |
+| `TryGetResult(out AResult): Boolean` | Returns immediately, with `True` only if the operation is Completed |
+| `GetException: Exception` | Returns a copy of the exception, owned by the caller and requiring explicit release, or `nil` if the operation has not faulted |
 
-`TAsyncOperationState`: `Pending` (created, not started), `Running`, `Completed`, `Faulted`, `Cancelled`. The last three are final: an operation reaches one only once.
+`TAsyncOperationState` defines five states: `Pending` (created but not yet started), `Running`, `Completed`, `Faulted` and `Cancelled`. The last three are terminal states. Once an operation reaches one of them, its state cannot change again.
 
 ## Waiting
 
@@ -181,34 +185,36 @@ end;
 | `WaitForResult(T)` | the result | raises a copy of the exception | `EAsyncCancelException` | `EAsyncTimeoutException` |
 | `TryWaitForResult(T, R)` | `True` | `False` | `False` | `False` |
 
-The timeout is in milliseconds (`INFINITE` by default). On the main thread the wait serves `Synchronize` and `Queue` (`CheckSynchronize` in 10 ms slices), so `dmSynchronize` and `dmQueue` callbacks do not deadlock it; they run inside the wait. On other threads it blocks on an event. A timeout does not cancel the operation.
+The timeout is expressed in milliseconds and defaults to `INFINITE`. When called from the main thread, the wait processes `Synchronize` and `Queue` callbacks by calling `CheckSynchronize` in 10 ms intervals. This allows callbacks dispatched through `dmSynchronize` or `dmQueue` to execute during the wait without deadlocking it. On other threads, the wait blocks on an event.
+
+A timeout only ends the wait; it does not cancel the underlying operation.
 
 ## Cancellation
 
-Cancellation is a request. What it does depends on the operation:
+Cancellation is a request rather than an unconditional termination of the task. Its effect depends on the type of operation:
 
 | Operation | Effect of `Cancel` |
 |-----------|--------------------|
-| `Run`, `New` | Cooperative. Before the task starts: Cancelled without running it. While it runs: the task checks `IsCancellationRequested` and raises `EAsyncCancelException` (Cancelled). A task that returns normally ends Completed; another exception ends Faulted |
-| `ContinueWith`, `WhenAll`, `WhenAny`, `RunWithTimeout` | Cancelled at once; forwarded to the operations it depends on |
-| `Delay`, `CreateCancellationTokenWithTimeout` | Cancelled at once, timer disposed; callbacks on a pool thread, never inside `Cancel` |
-| `RunWithRetry` | During an attempt: cooperative, as `Run`. During the wait between attempts: Cancelled at once, timer disposed, callbacks on a pool thread |
-| `FromOperation` | Forwarded to the followed operation; ends when that one does |
-| Completion source | Only `OnCancelled` handlers run: the producer ends the operation (e.g. `TrySetCancelled`) |
+| `Run`, `New` | Cooperative cancellation. If requested before the task starts, the operation becomes Cancelled without executing the task. While running, the task checks `IsCancellationRequested` and raises `EAsyncCancelException` to end as Cancelled. A normal return produces Completed; any other exception produces Faulted |
+| `ContinueWith`, `WhenAll`, `WhenAny`, `RunWithTimeout` | The operation is cancelled immediately, and the request is forwarded to its dependencies |
+| `Delay`, `CreateCancellationTokenWithTimeout` | The operation is cancelled immediately and the timer is disposed of. Callbacks are dispatched from a pool thread, never from within `Cancel` |
+| `RunWithRetry` | Cancellation is cooperative during an attempt, as with `Run`. Between attempts, the operation is cancelled immediately, the timer is disposed of and callbacks are dispatched from a pool thread |
+| `FromOperation` | Forwards the request to the underlying operation and completes when that operation does |
+| Completion source | Only the `OnCancelled` handlers run. The producer is responsible for completing the operation, for example with `TrySetCancelled` |
 
-Cancelling never raises in the caller. `EAsyncCancelException` comes from `WaitForResult` on a cancelled operation, or from the task itself.
+Calling `Cancel` does not raise an exception in the caller. `EAsyncCancelException` is raised by `WaitForResult` when the operation has been cancelled, or by the task itself.
 
 ## Errors
 
-- An exception raised by the task ends the operation Faulted. `OnError` receives the original object, owned by the operation: do not free it or keep it after the callback.
-- **No `OnError`**: the fault goes to `TAsyncCore.OnUnhandledError`, when assigned, dispatched with the mode of the operation. This applies to `Run`, `New`, `FromOperation`, `RunWithRetry` and to the task of `RunWithTimeout` (even when the caller waits on the result). The completion sources and the results of `ContinueWith`, `WhenAll` and `WhenAny` do not report.
-- **Exceptions raised by callbacks** (`OnSuccess`, `OnError`, `OnFinally`, `OnCompletion`, `OnCancelled`) never reach the dispatching thread and never change the state: they go to `OnUnhandledError`; without it, to `ApplicationHandleException` (VCL/FMX) when the callback ran on the main thread; otherwise they are dropped. An exception raised by `OnUnhandledError` itself is ignored.
-- **Copies**: `WaitForResult`, `WaitForCompletion(..., True)` and `GetException` hand out copies, since the operation owns its exception. Without a registered cloner the copy keeps class, message and `HelpContext` only. `IAMClient4D.Exceptions` registers a cloner for `EIAM4DException`, so library exceptions keep all their fields.
+- If a task raises an exception, the operation enters the Faulted state. `OnError` receives the original exception object, which is owned by the operation. Do not free it or retain a reference to it after the callback returns.
+- **When no `OnError` handler is registered**: the exception is passed to `TAsyncCore.OnUnhandledError`, if assigned, using the operation's dispatch mode. This applies to `Run`, `New`, `FromOperation`, `RunWithRetry` and the task executed by `RunWithTimeout`, even if the caller is waiting for the result. Completion sources and the operations returned by `ContinueWith`, `WhenAll` and `WhenAny` do not report errors through this handler.
+- **Exceptions raised by callbacks** (`OnSuccess`, `OnError`, `OnFinally`, `OnCompletion`, `OnCancelled`) do not propagate to the dispatching thread or change the operation's state. They are passed to `OnUnhandledError`. If no handler is assigned, they are passed to `ApplicationHandleException` (VCL/FMX) when the callback runs on the main thread; otherwise they are discarded. Exceptions raised by `OnUnhandledError` itself are ignored.
+- **Exception copies**: because the operation owns the original exception, `WaitForResult`, `WaitForCompletion(..., True)` and `GetException` return or raise copies. Without a registered cloner, a copy preserves only the exception class, message and `HelpContext`. `IAMClient4D.Exceptions` registers a cloner for `EIAM4DException`, ensuring that the library's exceptions retain all their fields.
 
 | Member | Description |
 |--------|-------------|
-| `class property OnUnhandledError: TAsyncCoreErrorCallback` | Global handler. Runs on the thread of the callback (a pool thread with `dmInline`). Set it at startup |
-| `RegisterExceptionCloner(AClass, ACloner)` | Copies of `AClass` and descendants; the most specific registered ancestor wins; `nil` removes the registration. A cloner that raises or returns `nil` falls back to the default copy. Register at startup |
+| `class property OnUnhandledError: TAsyncCoreErrorCallback` | Global handler invoked on the callback's thread (a pool thread with `dmInline`). Set it at startup |
+| `RegisterExceptionCloner(AClass, ACloner)` | Registers a cloner for `AClass` and its descendants. The most specific registered ancestor takes precedence. Pass `nil` to remove a registration. If the cloner raises an exception or returns `nil`, the default copying behaviour is used. Register cloners at startup |
 
 <!-- snippet ver=3.0 kind=decl ctx=async -->
 ```delphi
@@ -242,18 +248,18 @@ end;
 
 ## Completion sources
 
-`TAsyncTaskCompletionSource<T>` (`IAsyncTaskCompletionSource<T>`) and `TAsyncTaskCompletionSource` (`IAsyncTaskCompletionSource`) turn a callback or event API into an operation. Thread-safe. Hold them through the interface.
+`TAsyncTaskCompletionSource<T>` (`IAsyncTaskCompletionSource<T>`) and `TAsyncTaskCompletionSource` (`IAsyncTaskCompletionSource`) allow callback-based or event-based APIs to be represented as asynchronous operations. Both are thread-safe and should be held through their interfaces.
 
 | Member | Description |
 |--------|-------------|
-| `Create(ADispatchMode = dmQueue)` | Mode of the callbacks registered on `Operation` |
-| `Operation` | The operation to hand out |
-| `TrySetResult(AValue)` / `TrySetResult` | Completed; `False` when already final |
-| `TrySetException(AException)` | Faulted. Takes ownership of `AException` in any case (freed when already final) |
-| `TrySetCancelled` | Cancelled |
-| `SetResult`, `SetException`, `SetCancelled` | As the `Try*` versions; `EAsyncException` when already final |
+| `Create(ADispatchMode = dmQueue)` | Sets the dispatch mode for callbacks registered on `Operation` |
+| `Operation` | Returns the operation to expose to callers |
+| `TrySetResult(AValue)` / `TrySetResult` | Completes the operation successfully. Returns `False` if it is already final |
+| `TrySetException(AException)` | Ends the operation as Faulted. Always takes ownership of `AException`, freeing it if the operation is already final |
+| `TrySetCancelled` | Ends the operation as Cancelled |
+| `SetResult`, `SetException`, `SetCancelled` | Equivalent to the corresponding `Try*` methods, but raise `EAsyncException` if the operation is already final |
 
-The callbacks of `Operation` are dispatched from the thread that calls `Try*`/`Set*`. To attach promise callbacks, wrap the operation with `FromOperation`: no thread is blocked while it waits, and a cancellation raises nothing.
+Callbacks registered on `Operation` are dispatched from the thread that calls `Try*` or `Set*`. To use promise callbacks instead, wrap the operation with `FromOperation`. This does not block a thread while waiting for completion, and cancellation does not raise an exception.
 
 <!-- snippet ver=3.0 kind=body ctx=async -->
 ```delphi
@@ -281,15 +287,17 @@ LSource.TrySetResult('value');
 
 ## Combinators
 
-They need no main thread: their internal continuations run on the completing thread or on pool threads. `ADispatchMode` (default `dmSynchronize`) is the mode of the callbacks registered on the returned operation (`OnCompletion`, `OnCancelled`). The returned operation has no `OnSuccess`: use `FromOperation(...)`, `OnCompletion` with `TryGetResult`, or a wait.
+Combinators do not depend on the main thread. Their internal continuations run on the thread that completes the source operation or on a pool thread. `ADispatchMode`, which defaults to `dmSynchronize`, controls how callbacks registered on the returned operation (`OnCompletion`, `OnCancelled`) are dispatched.
+
+The returned operation does not expose `OnSuccess`. To handle the result, wrap it with `FromOperation(...)`, call `TryGetResult` from an `OnCompletion` callback, or wait for completion.
 
 | Method | Result |
 |--------|--------|
-| `ContinueWith<T, TResult>(AOperation, AContinuation, ADispatchMode)` | `AContinuation` runs on a pool thread with the result of `AOperation`. A faulted source gives a Faulted result (copy of the exception), a cancelled one a Cancelled result; `EAsyncCancelException` raised by the continuation gives Cancelled |
-| `WhenAll<T>(AOperations, ADispatchMode)` | The results in the order of `AOperations`. The first fault (copy) or cancellation ends it at once; the other operations go on. No operations: completed with an empty array |
-| `WhenAny<T>(AOperations, ADispatchMode)` | The outcome of the first operation that ends (result, fault or cancellation); the others go on. No operations: Faulted (`EAsyncException`) |
+| `ContinueWith<T, TResult>(AOperation, AContinuation, ADispatchMode)` | Runs `AContinuation` on a pool thread, passing it the result of `AOperation`. If the source fails, the returned operation becomes Faulted with a copy of the exception; if the source is cancelled, it becomes Cancelled. If the continuation raises `EAsyncCancelException`, the returned operation also becomes Cancelled |
+| `WhenAll<T>(AOperations, ADispatchMode)` | Returns the results in the order of `AOperations`. The first failure or cancellation ends the returned operation immediately (with a copy of the exception on failure); the remaining operations continue. An empty input completes successfully with an empty array |
+| `WhenAny<T>(AOperations, ADispatchMode)` | Returns the outcome of the first operation to finish, whether it succeeds, fails or is cancelled. The remaining operations continue. An empty input produces a Faulted operation (`EAsyncException`) |
 
-`Cancel` on the result cancels it at once and cancels the operations it depends on.
+Calling `Cancel` on the returned operation cancels it immediately and forwards the cancellation request to the operations on which it depends.
 
 <!-- snippet ver=3.0 kind=body ctx=async -->
 ```delphi
@@ -319,20 +327,20 @@ Writeln(LSum.WaitForResult(10000)); // 3
 
 `RunWithRetry<T>(ATask, AMaxRetries = 3, AInitialDelay = 1000, ABackoffStrategy = Exponential, AMaxDelay = 30000, AShouldRetry = nil, ADispatchMode = dmSynchronize): IAsyncOperation<T>`
 
-- One attempt plus up to `AMaxRetries` retries (0 = one attempt). `AMaxRetries` < 0 raises `EArgumentOutOfRangeException` at the call.
-- Each attempt is a pool task; between attempts no thread waits, the shared timer thread serves the delay.
-- A failed attempt is retried unless `AShouldRetry` returns `False`. Never retried: `EAsyncCancelException` (Cancelled), and any exception raised after `Cancel` (Cancelled). An exception raised by `AShouldRetry` ends the operation Faulted with it.
-- When the retries are exhausted the operation is Faulted with the last exception.
-- `ADispatchMode` is the mode of the returned operation, which is also the operation passed to `ATask`.
+- The task runs once initially and can be retried up to `AMaxRetries` times. A value of 0 allows a single attempt. If `AMaxRetries` is negative, the call raises `EArgumentOutOfRangeException`.
+- Each attempt runs as a thread-pool task. Between attempts, a shared timer thread manages the delay without blocking a pool thread.
+- A failed attempt is retried unless `AShouldRetry` returns `False`. `EAsyncCancelException` and exceptions raised after a call to `Cancel` are never retried; in both cases, the operation ends as Cancelled. If `AShouldRetry` itself raises an exception, the operation ends as Faulted with that exception.
+- Once all retries have been exhausted, the operation ends as Faulted with the exception from the last attempt.
+- `ADispatchMode` sets the dispatch mode of the returned operation, which is also the operation passed to `ATask`.
 
-Delay before retry `n` (0 for the first retry), capped at `AMaxDelay`:
+The delay before retry `n` (where 0 is the first retry) is calculated as follows and capped at `AMaxDelay`:
 
 | `TBackoffStrategy` | Delay |
 |--------------------|-------|
 | `Fixed` | `AInitialDelay` |
 | `Linear` | `AInitialDelay * (n + 1)` |
 | `Exponential` | `AInitialDelay * 2^n` |
-| `ExponentialJitter` | Exponential (capped), then random between 50% and 100% of it |
+| `ExponentialJitter` | Exponential delay (capped), randomised to between 50% and 100% of that value |
 
 <!-- snippet ver=3.0 kind=body ctx=async -->
 ```delphi
@@ -352,15 +360,18 @@ Writeln(LOperation.WaitForResult);
 
 ## Timeouts and delays
 
-One shared timer thread serves `Delay`, `RunWithTimeout`, `CreateCancellationTokenWithTimeout` and the waits of `RunWithRetry`; a fired timer runs its work on a pool thread. Timers still pending at unit finalization never fire: what they hold is released.
+A single shared timer thread manages `Delay`, `RunWithTimeout`, `CreateCancellationTokenWithTimeout` and the intervals between attempts in `RunWithRetry`. When a timer fires, its work is executed on a pool thread.
+
+Timers that are still pending during unit finalization never fire. Associated delays and pending retry waits end as `Cancelled` without invoking callbacks, and the resources they hold are released (see [End of the program](#end-of-the-program)).
 
 | Method | Description |
 |--------|-------------|
-| `RunWithTimeout<T>(ATask, ATimeoutMs, ADispatchMode = dmSynchronize)` | Runs `ATask`. After `ATimeoutMs`: Faulted with `EAsyncTimeoutException` (`Operation timed out after N ms`), and `Cancel` on the task, which should check `IsCancellationRequested`. Otherwise the outcome of the task (a fault as a copy). `ADispatchMode` applies to the result and to the task operation, whose `OnCancelled` handlers run on a pool thread at timeout: where the main thread does not serve `Synchronize`, use `dmInline` or `dmQueue` |
-| `Delay(AMilliseconds, ADispatchMode = dmSynchronize): IAsyncOperation` | Completed after the delay; `INFINITE` never completes. A `Cancel` before completion always wins (Cancelled) |
-| `CreateCancellationTokenWithTimeout(ATimeoutMs, ADispatchMode = dmSynchronize)` | A `Delay`, used as a token. Cancel it to dispose its timer earlier |
-| `LinkCancellationToken(AOperation, AToken)` | When `AToken` completes (expires), calls `AOperation.Cancel`. A cancelled token does nothing. The link is dropped when either one ends; the token is not cancelled, since it may be linked to other operations. Nothing happens for a final `AOperation` |
-| `PendingTimerCount: Integer` | Timers waiting in the timer thread. Diagnostics |
+| `RunWithTimeout<T>(ATask, ATimeoutMs, ADispatchMode = dmSynchronize)` | Runs `ATask`. If `ATimeoutMs` elapses first, the returned operation becomes Faulted with `EAsyncTimeoutException` (`Operation timed out after N ms`) and `Cancel` is called on the task, which should check `IsCancellationRequested`. Otherwise, the returned operation reflects the task's outcome, with a copy of any exception. `ADispatchMode` applies to both the returned operation and the task operation. At timeout, the task's `OnCancelled` handlers are dispatched from a pool thread; if the main thread does not process `Synchronize` callbacks, use `dmInline` or `dmQueue` |
+| `Delay(AMilliseconds, ADispatchMode = dmSynchronize): IAsyncOperation` | Completes after the specified delay. With `INFINITE`, it never completes on its own. A call to `Cancel` before completion always takes precedence and ends the operation as Cancelled |
+| `CreateCancellationTokenWithTimeout(ATimeoutMs, ADispatchMode = dmSynchronize)` | Creates a `Delay` to use as a timeout token. Cancel the token to dispose of its timer early |
+| `LinkCancellationToken(AOperation, AToken)` | Calls `AOperation.Cancel` when `AToken` completes (expires). Cancelling the token itself has no effect on the linked operation. The link is removed when either operation ends; the token is not cancelled because other operations may still depend on it. If `AOperation` is already final, nothing happens |
+| `PendingTimerCount: Integer` | Number of timers currently pending in the timer thread (for diagnostics) |
+| `JitterRandom: UInt64` | Returns a random value for retry jitter, as used by `ExponentialJitter`. Thread-safe, seeded per process and independent of `RandSeed`. Not suitable for cryptographic use |
 
 <!-- snippet ver=3.0 kind=body ctx=async -->
 ```delphi
@@ -386,7 +397,7 @@ TAsyncCore.Delay(1000, TAsyncCallbackDispatchMode.dmInline).OnCompletion(
   end);
 ```
 
-A timeout for any operation:
+To apply a timeout to any operation, create a timeout token and link it to that operation:
 
 <!-- snippet ver=3.0 kind=body ctx=async -->
 ```delphi
@@ -404,13 +415,67 @@ TAsyncCore.LinkCancellationToken(LOperation, LToken); // Cancel after 10 s
 
 | Class | Raised by |
 |-------|-----------|
-| `EAsyncException` | Base class. Also: `Set*` on a completed source, an operation completed without a result, `WhenAny` with no operations |
-| `EAsyncCancelException` | `WaitForResult` on a cancelled operation (`Asynchronous operation was cancelled`); raise it in a task to end it Cancelled |
-| `EAsyncTimeoutException` | Waits that time out (`Operation timed out`), `RunWithTimeout` (`Operation timed out after N ms`) |
+| `EAsyncException` | Base exception class. Also raised by `Set*` on a completed source, by an operation completed without a result, and by `WhenAny` with no operations |
+| `EAsyncCancelException` | Raised by `WaitForResult` on a cancelled operation (`Asynchronous operation was cancelled`). Raise it within a task to end the operation as Cancelled |
+| `EAsyncTimeoutException` | Raised when a wait times out (`Operation timed out`) or by `RunWithTimeout` (`Operation timed out after N ms`) |
 
 ## Thread-safety and lifetime
 
-- Operations and completion sources are thread-safe. A promise is not: configure it on one thread, then call `Run`.
-- Operations are interfaces: a running task keeps its operation alive, so the caller may drop the reference. Callbacks registered on an operation are released when it ends.
-- `OnUnhandledError` and `RegisterExceptionCloner` are global: set them at startup.
-- `TAsyncOperationController` and `TAsyncOperationController<T>` implement the operations; a subclass completes them with the protected `TrySetResult`, `TryComplete` and `SignalCompletion`. `TAsyncCorePromise<T>`, `TAsyncCoreVoidPromise` and `TAsyncRetryOperation<T>` are implementation classes: use `TAsyncCore`.
+- Operations and completion sources are thread-safe. Promises are not: configure a promise on a single thread before calling `Run`.
+- Operations are exposed through interfaces. A running task retains a reference to its operation, so the caller can release its own reference safely. Callbacks registered on an operation are released when the operation ends.
+- `OnUnhandledError`, `RegisterExceptionCloner` and `ThreadPool` affect the entire library. Configure them at startup.
+- `TAsyncOperationController` and `TAsyncOperationController<T>` implement the operation interfaces. Subclasses can complete their operations through the protected methods `TrySetResult`, `TryComplete` and `SignalCompletion`. `TAsyncCorePromise<T>`, `TAsyncCoreVoidPromise` and `TAsyncRetryOperation<T>` are implementation classes; use `TAsyncCore` instead of instantiating them directly.
+
+### End of the program
+
+In an EXE, the RTL waits for outstanding thread-pool tasks after Async.Core has been finalized. These tasks, as well as any other threads that outlive the unit, may still call its methods. During finalization, Async.Core waits up to 3 seconds for threads currently accessing the timer infrastructure or exception-cloner registry before releasing those resources. Once the unit has been closed, the following rules apply:
+
+- Pending timers never fire. Any associated `Delay`, timeout token or `RunWithRetry` operation waiting for its next attempt ends as `Cancelled`, releasing threads waiting for it. In particular, a task waiting indefinitely can resume, allowing the RTL to finish shutting down the application. No callbacks are invoked: this includes `OnCompletion`, `OnCancelled` and `OnError`, as well as the continuations used by `ContinueWith`, `WhenAll`, `WhenAny`, `FromOperation` and `LinkCancellationToken`, which no longer complete. User code must not execute during finalization or under the loader lock of a DLL being unloaded. The task associated with a pending `RunWithRetry` is released. For `RunWithTimeout`, only the timer is discarded; the operation completes when its task ends. If your application relies on these callbacks, ensure that the operations finish before shutdown.
+- Subsequent calls to `Delay` and `CreateCancellationTokenWithTimeout` return an operation that is already `Cancelled`. If an attempt in `RunWithRetry` fails, the operation ends as `Faulted` with that exception, without retrying. `RunWithTimeout` executes its task without enforcing the timeout.
+- `GetException`, `WaitForResult` and `WaitForCompletion` preserve only the exception class, message and `HelpContext` when copying an exception, since the cloners are no longer available. `RegisterExceptionCloner` has no effect, and `PendingTimerCount` returns `0`.
+- If a thread does not leave one of these calls within 3 seconds, the affected resources remain allocated. This can happen when the host of a DLL exits without calling `FreeLibrary`: the system may already have terminated DLL threads while they were inside these calls. Finalization stops the timer thread and continues without waiting more than 1 second for any lock that such a thread might hold, preventing shutdown from hanging there.
+
+The other units in the library that maintain global state follow the same shutdown pattern. These include the shared JWKS providers, discovery cache, HTTP client factory, app redirect registry, `OpenURLHandler`, DMVC user providers, user management validator and OpenSSL loader. Finalization waits for calls already in progress, while subsequent calls find the unit closed (the CHANGELOG for 3.1.0 documents the behaviour of each unit). These units use `TIAM4DUnitGate` (`IAMClient4D.Common.UnitGate`) to coordinate shutdown. Async.Core maintains its own implementation of the same logic so that it continues to depend only on the RTL.
+
+### Running in a DLL
+
+All tasks started by Async.Core and IAMClient4D, including login, local server callbacks and background JWKS refreshes, run on `TAsyncCore.ThreadPool`. If this property is `nil` (the default), they use `TThreadPool.Default` instead.
+
+When a DLL is unloaded (`DLL_PROCESS_DETACH`, under the loader lock), the RTL cannot wait for the threads in the default pool to finish. Instead, it terminates them using `TerminateThread`, leaving their objects allocated. A DLL leak report may therefore include objects such as `TQueueWorkerThread`, `TWorkStealingQueue` and `TLightweightEvent`.
+
+Since the default pool cannot be freed externally, a DLL using the library should provide its own thread pool and release it before the host calls `FreeLibrary`. When called outside the DLL unload sequence, `TThreadPool.Destroy` can wait for its threads to finish.
+
+| Member | Description |
+|--------|-------------|
+| `class property ThreadPool: TThreadPool` | Thread pool used by the library's tasks. `nil` selects `TThreadPool.Default`. The library never frees the configured pool |
+| `RunTask(AProc): ITask` | Runs `AProc` on `ThreadPool` or on the default pool if none is configured. All tasks in the library are started through this method |
+
+The following example shows how to initialise and release a DLL's thread pool, using functions that the host calls after `LoadLibrary` and before `FreeLibrary`:
+
+<!-- snippet ver=3.0 kind=decl ctx=async uses=System.Threading -->
+```delphi
+var
+  GPool: TThreadPool;
+
+// Startup of the DLL, before any operation
+procedure InitLibrary;
+begin
+  GPool := TThreadPool.Create;
+  TAsyncCore.ThreadPool := GPool;
+end;
+
+// Before FreeLibrary: free the clients first (a Keycloak client stops its callback server and
+// waits for the code exchange in progress), let every operation end, then release the pool
+procedure BeforeUnload;
+begin
+  TAsyncCore.ThreadPool := nil;
+  FreeAndNil(GPool);
+end;
+```
+
+- Assign `ThreadPool` before starting the first operation and reset it to `nil` only after all operations have ended. The property is read once per task without locking, so the pool must remain alive for the lifetime of every task started on it.
+- Release the pool only when no work remains. `TThreadPool.Destroy` waits for threads that are executing tasks, but queued tasks will never run. Their operations would therefore never complete, leaving any callers waiting for them blocked indefinitely.
+- Make sure `PendingTimerCount` is `0`. If a timer fires after `ThreadPool := nil`, its work is submitted to the default pool again. Cancel any outstanding delays and timeout tokens before releasing the pool.
+- The timer thread is separate from the thread pool. During DLL unload, Async.Core finalization lets it exit its loop and enter a waiting state before terminating it, with no resources left allocated or locks held by that thread. The timer thread is created only when the first `Delay`, `RunWithTimeout`, `RunWithRetry` wait or timeout token is requested; IAMClient4D itself does not use any of these.
+- In a DLL, the first timer waits for the timer thread to start, so that the thread is running when the DLL is unloaded. This wait is normally brief, but lasts 1 second if the caller holds the loader lock, as happens when a timer is started during DLL initialization. In that case, the thread cannot start until the DLL has finished loading.
+- The `tests/Async/DllUnload` tests load a DLL, execute tasks, a continuation and a `Delay`, then unload it. When the custom pool is released first, the DLL leak report is empty; when the default pool is used, leaks are reported. A host that exits without calling `FreeLibrary` shuts down as quickly as one that explicitly unloads the DLL. In 400 unloads immediately after creating the first timer, and in a failed DLL load after starting a timer, no hangs occur. A host that exits while DLL threads are still inside Async.Core also completes finalization.

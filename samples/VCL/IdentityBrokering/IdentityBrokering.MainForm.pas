@@ -21,6 +21,7 @@ uses
   Vcl.WinXCtrls,
   Async.Core,
   IAMClient4D.Core,
+  IAMClient4D.User,
   IAMClient4D.IdentityProvider.Core,
   Samples.PendingOperations,
   IdentityBrokering.SpidRegistry,
@@ -344,7 +345,7 @@ type
     procedure StartLogin(const AIdpHint: string);
     procedure RunAuthorizationFlow(const AIdpHint: string);
     procedure ShowSession(const AAccessToken: string);
-    procedure AddUserInfo(const AUserInfo: TIAM4DUserInfo);
+    procedure AddUser(const AUser: IIAM4DUser);
     procedure AddAccessToken(const AAccessToken: string);
     procedure UpdateSessionState;
     procedure UpdateAdminAccess(const AAccessToken: string);
@@ -624,44 +625,28 @@ end;
 
 procedure TMainForm.ShowSession(const AAccessToken: string);
 var
-  LAccessToken: string;
+  LUser: IIAM4DUser;
 begin
-  LAccessToken := AAccessToken;
   LoginMemo.Clear;
-  FPending.BeginOperation;
-  FClient.GetUserInfoAsync
-    .OnSuccess(
-    procedure(const AUserInfo: TIAM4DUserInfo)
-    begin
-      FUserName := AUserInfo.PreferredUsername;
-      AddUserInfo(AUserInfo);
-    end)
-    .OnError(
-    procedure(const E: Exception)
-    begin
-      LoginMemo.Lines.Add('User info not available: ' + E.Message);
-    end)
-    .OnFinally(
-    procedure
-    begin
-      AddAccessToken(LAccessToken);
-      UpdateSessionState;
-      FPending.EndOperation;
-    end)
-    .Run;
+  // Loaded by the login (UserInfo merged over the ID token): no network here
+  LUser := FClient.GetUser;
+  if Assigned(LUser) then
+  begin
+    FUserName := LUser.Username.ValueOrDefault(LUser.Sub);
+    AddUser(LUser);
+  end;
+  AddAccessToken(AAccessToken);
+  UpdateSessionState;
 end;
 
-procedure TMainForm.AddUserInfo(const AUserInfo: TIAM4DUserInfo);
+procedure TMainForm.AddUser(const AUser: IIAM4DUser);
+var
+  LLine: string;
 begin
   LoginMemo.Lines.BeginUpdate;
   try
-    LoginMemo.Lines.Add('=== User info ===');
-    LoginMemo.Lines.Add('Username: ' + AUserInfo.PreferredUsername);
-    LoginMemo.Lines.Add('Name:     ' + AUserInfo.Name);
-    LoginMemo.Lines.Add('Email:    ' + AUserInfo.Email);
-    LoginMemo.Lines.Add('Sub:      ' + AUserInfo.Sub);
-    LoginMemo.Lines.Add(FormatJSON(AUserInfo.RawJSON));
-    LoginMemo.Lines.Add('');
+    for LLine in UserLines(AUser) do
+      LoginMemo.Lines.Add(LLine);
   finally
     LoginMemo.Lines.EndUpdate;
   end;
@@ -685,11 +670,14 @@ procedure TMainForm.UserInfoActionExecute(Sender: TObject);
 begin
   LoginMemo.Clear;
   FPending.BeginOperation;
-  FClient.GetUserInfoAsync
+  // Reloads the user from the identity provider (e.g. after a change of the profile)
+  FClient.LoadUserAsync
     .OnSuccess(
-    procedure(const AUserInfo: TIAM4DUserInfo)
+    procedure(const AUser: IIAM4DUser)
     begin
-      AddUserInfo(AUserInfo);
+      FUserName := AUser.Username.ValueOrDefault(AUser.Sub);
+      AddUser(AUser);
+      UpdateSessionState;
     end)
     .OnError(
     procedure(const E: Exception)

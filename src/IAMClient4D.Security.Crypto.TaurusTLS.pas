@@ -110,7 +110,7 @@ type
     /// <remarks>
     /// Keyed by the key material (DER SubjectPublicKeyInfo): a rotated key is a new entry.
     /// Default DEFAULT_KEY_CACHE_CAPACITY, 0 disables the cache. Keys are freed when dropped,
-    /// at unit finalization and when TaurusTLS unloads OpenSSL.
+    /// at unit finalization and when TaurusTLS unloads OpenSSL; setting it while unloaded does nothing.
     /// </remarks>
     /// <exception cref="EArgumentOutOfRangeException">Value outside 0..MAX_KEY_CACHE_CAPACITY</exception>
     class property KeyCacheCapacity: Integer read GetKeyCacheCapacity write SetKeyCacheCapacity;
@@ -123,13 +123,13 @@ uses
   System.Generics.Collections,
   System.Hash,
   System.SyncObjs,
-  TaurusTLSLoader,
   TaurusTLSHeaders_types,
   TaurusTLSHeaders_bn,
   TaurusTLSHeaders_evp,
   TaurusTLSHeaders_x509,
   TaurusTLSHeaders_err,
   IAMClient4D.Common.SecureMemory,
+  IAMClient4D.Common.UnitGate,
   IAMClient4D.Crypto.TaurusTLS.Common;
 
 const
@@ -266,7 +266,9 @@ type
   /// </summary>
   /// <remarks>
   /// Callers get their own reference (EVP_PKEY_up_ref) and free it: dropping a key
-  /// in use by another thread only releases the cache reference.
+  /// in use by another thread only releases the cache reference. Acquire, Clear and SetCapacity
+  /// call OpenSSL: only between TIAM4DOpenSSL.EnterCalls and LeaveCalls. Drop forgets the keys without
+  /// calling OpenSSL (keys of an OpenSSL unloaded). Destroy frees no key.
   /// </remarks>
   TPublicKeyCache = class
   private
@@ -285,12 +287,15 @@ type
     // Key referenced for the caller (EVP_PKEY_free when done); nil if the DER is rejected
     function Acquire(const ASubjectPublicKeyInfo: TBytes): PEVP_PKEY;
     procedure Clear;
+    procedure Drop;
     function Stats: TIAM4DKeyCacheStats;
     procedure SetCapacity(AValue: Integer);
   end;
 
 var
   GKeyCache: TPublicKeyCache;
+  // Gate of GKeyCache, open from the initialization to the finalization
+  GCacheGate: TIAM4DUnitGate;
 
 { TPublicKeyCache }
 
@@ -316,7 +321,7 @@ end;
 
 destructor TPublicKeyCache.Destroy;
 begin
-  Clear;
+  // Keys left only once OpenSSL is unloaded: never freed
   FEntries.Free;
   FLock.Free;
   inherited;
@@ -402,6 +407,17 @@ begin
   end;
 end;
 
+procedure TPublicKeyCache.Drop;
+begin
+  FLock.Enter;
+  try
+    // Memory of the OpenSSL unloaded: nothing to free here
+    FEntries.Clear;
+  finally
+    FLock.Leave;
+  end;
+end;
+
 function TPublicKeyCache.Stats: TIAM4DKeyCacheStats;
 begin
   FLock.Enter;
@@ -427,20 +443,32 @@ begin
   end;
 end;
 
-// Referenced key for the caller; decoded each time once the cache is gone (finalization)
+// Inside the OpenSSL calls. Referenced key for the caller; decoded each time once the cache is
+// closed (finalization)
 function AcquirePublicKey(const ASubjectPublicKeyInfo: TBytes): PEVP_PKEY;
 begin
-  if GKeyCache <> nil then
-    Result := GKeyCache.Acquire(ASubjectPublicKeyInfo)
-  else
-    Result := DecodePublicKey(ASubjectPublicKeyInfo);
+  if not GCacheGate.Enter then
+    Exit(DecodePublicKey(ASubjectPublicKeyInfo));
+  try
+    Result := GKeyCache.Acquire(ASubjectPublicKeyInfo);
+  finally
+    GCacheGate.Leave;
+  end;
 end;
 
-// Registered with TaurusTLS: runs on OpenSSL unload while its functions are still bound
-procedure ReleaseCachedKeys;
+// Unload handler (TIAM4DOpenSSL.SetUnloadHandler): calls closed, none running. Keys of the OpenSSL
+// loaded are freed, those of one already unloaded only forgotten
+procedure ReleaseCachedKeys(AFreeKeys: Boolean);
 begin
-  if GKeyCache <> nil then
-    GKeyCache.Clear;
+  if GCacheGate.Enter then
+  try
+    if AFreeKeys then
+      GKeyCache.Clear
+    else
+      GKeyCache.Drop;
+  finally
+    GCacheGate.Leave;
+  end;
 end;
 
 function DigestOf(AHashAlg: TIAM4DHashAlgorithm): PEVP_MD;
@@ -481,19 +509,33 @@ begin
   TIAM4DOpenSSL.EnsureLoaded;
 end;
 
-// GKeyCache is nil only after finalization
+// After the finalization: zero counters
 class function TIAM4DTaurusTLSCryptoProvider.KeyCacheStats: TIAM4DKeyCacheStats;
 begin
-  if GKeyCache <> nil then
-    Result := GKeyCache.Stats
-  else
-    Result := Default(TIAM4DKeyCacheStats);
+  if not GCacheGate.Enter then
+    Exit(Default(TIAM4DKeyCacheStats));
+  try
+    Result := GKeyCache.Stats;
+  finally
+    GCacheGate.Leave;
+  end;
 end;
 
+// OpenSSL calls closed: the unload handler emptied the cache, or empties it before they open
 class procedure TIAM4DTaurusTLSCryptoProvider.ClearKeyCache;
 begin
-  if GKeyCache <> nil then
-    GKeyCache.Clear;
+  if not TIAM4DOpenSSL.TryEnterCalls then
+    Exit;
+  try
+    if GCacheGate.Enter then
+    try
+      GKeyCache.Clear;
+    finally
+      GCacheGate.Leave;
+    end;
+  finally
+    TIAM4DOpenSSL.LeaveCalls;
+  end;
 end;
 
 class function TIAM4DTaurusTLSCryptoProvider.GetKeyCacheCapacity: Integer;
@@ -506,8 +548,19 @@ begin
   if (AValue < 0) or (AValue > MAX_KEY_CACHE_CAPACITY) then
     raise EArgumentOutOfRangeException.CreateFmt(
       'KeyCacheCapacity must be between 0 and %d (got %d)', [MAX_KEY_CACHE_CAPACITY, AValue]);
-  if GKeyCache <> nil then
-    GKeyCache.SetCapacity(AValue);
+  // Trims: OpenSSL calls
+  if not TIAM4DOpenSSL.TryEnterCalls then
+    Exit;
+  try
+    if GCacheGate.Enter then
+    try
+      GKeyCache.SetCapacity(AValue);
+    finally
+      GCacheGate.Leave;
+    end;
+  finally
+    TIAM4DOpenSSL.LeaveCalls;
+  end;
 end;
 
 function TIAM4DTaurusTLSCryptoProvider.GetProviderName: string;
@@ -555,6 +608,7 @@ begin
   LE := nil;
   LS := nil;
   LM := nil;
+  TIAM4DOpenSSL.EnterCalls;
   try
     LCtx := BN_CTX_new();
     LN := BN_bin2bn(@AModulus[0], Length(AModulus), nil);
@@ -580,12 +634,16 @@ begin
 
     Result := SecureEquals(AExpectedEM, LActualEM);
   finally
-    BN_free(LM);
-    BN_free(LS);
-    BN_free(LE);
-    BN_free(LN);
-    BN_CTX_free(LCtx);
-    ERR_clear_error();
+    try
+      BN_free(LM);
+      BN_free(LS);
+      BN_free(LE);
+      BN_free(LN);
+      BN_CTX_free(LCtx);
+      ERR_clear_error();
+    finally
+      TIAM4DOpenSSL.LeaveCalls;
+    end;
   end;
 end;
 
@@ -599,7 +657,8 @@ var
 begin
   Result := False;
   // OpenSSL also accepts signatures shorter than k (leading zero bytes stripped)
-  if (ASaltLen < 0) or (DigestOf(AHashAlg) = nil) or
+  // DigestName, not DigestOf: no OpenSSL call before EnterCalls
+  if (ASaltLen < 0) or (DigestName(AHashAlg) = nil) or
      not TIAM4DRSAPublicKey.IsValid(AModulus, AExponent) or
      (Length(ASignature) <> TIAM4DRSAPublicKey.ModulusSize(AModulus)) then
     Exit;
@@ -607,6 +666,7 @@ begin
   // Allocated inside the try: a missing OpenSSL symbol raises
   LKey := nil;
   LMDCtx := nil;
+  TIAM4DOpenSSL.EnterCalls;
   try
     LKey := AcquirePublicKey(BuildRSASubjectPublicKeyInfo(AModulus, AExponent));
     if LKey = nil then
@@ -630,11 +690,15 @@ begin
     Result := EVP_DigestVerify(LMDCtx, @ASignature[0], Length(ASignature),
       BytesPtr(AMessage), Length(AMessage)) = 1;
   finally
-    if LMDCtx <> nil then
-      EVP_MD_CTX_free(LMDCtx);
-    if LKey <> nil then
-      EVP_PKEY_free(LKey);
-    ERR_clear_error();
+    try
+      if LMDCtx <> nil then
+        EVP_MD_CTX_free(LMDCtx);
+      if LKey <> nil then
+        EVP_PKEY_free(LKey);
+      ERR_clear_error();
+    finally
+      TIAM4DOpenSSL.LeaveCalls;
+    end;
   end;
 end;
 
@@ -673,6 +737,7 @@ begin
   // Allocated inside the try: a missing OpenSSL symbol raises
   LKey := nil;
   LPKeyCtx := nil;
+  TIAM4DOpenSSL.EnterCalls;
   try
     LKey := AcquirePublicKey(BuildECSubjectPublicKeyInfo(ACurve, AX, AY));
     if LKey = nil then
@@ -685,11 +750,15 @@ begin
     Result := EVP_PKEY_verify(LPKeyCtx, @LSignature[0], Length(LSignature),
       @AHash[0], Length(AHash)) = 1;
   finally
-    if LPKeyCtx <> nil then
-      EVP_PKEY_CTX_free(LPKeyCtx);
-    if LKey <> nil then
-      EVP_PKEY_free(LKey);
-    ERR_clear_error();
+    try
+      if LPKeyCtx <> nil then
+        EVP_PKEY_CTX_free(LPKeyCtx);
+      if LKey <> nil then
+        EVP_PKEY_free(LKey);
+      ERR_clear_error();
+    finally
+      TIAM4DOpenSSL.LeaveCalls;
+    end;
   end;
 end;
 
@@ -707,6 +776,7 @@ begin
   // Allocated inside the try: a missing OpenSSL symbol raises
   LKey := nil;
   LMDCtx := nil;
+  TIAM4DOpenSSL.EnterCalls;
   try
     LKey := AcquirePublicKey(BuildECSubjectPublicKeyInfo(ACurve, AX, AY));
     if LKey = nil then
@@ -721,21 +791,37 @@ begin
     Result := EVP_DigestVerify(LMDCtx, @LSignature[0], Length(LSignature),
       BytesPtr(AMessage), Length(AMessage)) = 1;
   finally
-    if LMDCtx <> nil then
-      EVP_MD_CTX_free(LMDCtx);
-    if LKey <> nil then
-      EVP_PKEY_free(LKey);
-    ERR_clear_error();
+    try
+      if LMDCtx <> nil then
+        EVP_MD_CTX_free(LMDCtx);
+      if LKey <> nil then
+        EVP_PKEY_free(LKey);
+      ERR_clear_error();
+    finally
+      TIAM4DOpenSSL.LeaveCalls;
+    end;
   end;
 end;
 
 initialization
   GKeyCache := TPublicKeyCache.Create;
-  Register_SSLUnloader(ReleaseCachedKeys);
+  GCacheGate.Open;
+  // Run when TaurusTLS unloads OpenSSL, before OPENSSL_cleanup
+  TIAM4DOpenSSL.SetUnloadHandler(ReleaseCachedKeys);
 
 finalization
-  // Before TaurusTLSLoader (used by this unit): OpenSSL still bound
-  FreeAndNil(GKeyCache);
+  // A thread that comes later decodes its keys; one that does not leave the gate keeps the cache.
+  // Its keys are freed only while OpenSSL is loaded: once unloaded the handler emptied the cache
+  if GCacheGate.Close then
+  begin
+    if TIAM4DOpenSSL.TryEnterCalls then
+    try
+      GKeyCache.Clear;
+    finally
+      TIAM4DOpenSSL.LeaveCalls;
+    end;
+    FreeAndNil(GKeyCache);
+  end;
 
 {$ELSE}
 // Unit is empty when TaurusTLS is not the active provider (mutual exclusivity)

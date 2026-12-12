@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.IdentityProvider.Keycloak.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -361,7 +361,7 @@ var
   LURL: string;
 begin
   LURL := GetInstanceURL(AAlias);
-  AResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+  AResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
   if AResponse.StatusCode = IAM4D_HTTP_STATUS_NOT_FOUND then
     Exit(False);
   EnsureResponseSuccess(AResponse, 'Get identity provider', LURL, IAM4D_HTTP_METHOD_GET);
@@ -400,7 +400,7 @@ begin
     LURL := LURL + 'search=' + TNetEncoding.URL.Encode(ASearch) + '&';
   LURL := LURL + 'first=' + AFirst.ToString + '&max=' + AMax.ToString;
 
-  LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+  LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
   EnsureResponseSuccess(LResponse, 'Get identity providers', LURL, IAM4D_HTTP_METHOD_GET);
   Result := ParseJSONArray<TIAM4DIdentityProvider>(LResponse.ContentAsString, 'identity providers response',
     TIAM4DIdentityProviderJSON.IdentityProviderFromJSON);
@@ -469,6 +469,9 @@ begin
       // Keycloak 24+ returns 100 providers when first/max are missing
       Result := nil;
       repeat
+        // One request per page: a realm with many providers outlives the token it started with
+        if Length(Result) > 0 then
+          RenewAuthorization(AHTTPClient);
         LPage := GetPage(AHTTPClient, '', Length(Result), IAM4D_DEFAULT_PAGE_SIZE);
         // A server that ignores first/max sends the first page again
         if (Length(Result) > 0) and (Length(LPage) > 0) and (LPage[0].Alias = Result[0].Alias) then
@@ -567,7 +570,7 @@ begin
       LURL: string;
     begin
       LURL := GetInstanceURL(AAlias);
-      EnsureResponseSuccess(TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodDelete, LURL),
+      EnsureResponseSuccess(AdminExecute(AHTTPClient, sHTTPMethodDelete, LURL),
         Format('Delete identity provider "%s"', [AAlias]), LURL, IAM4D_HTTP_METHOD_DELETE);
     end);
 end;
@@ -583,7 +586,7 @@ begin
       LResponse: IHTTPResponse;
     begin
       LURL := GetAdminURL + '/identity-provider/providers/' + EncodePathSegment(AProviderID.Trim);
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
       // Keycloak answers 400 for a provider type it does not have
       if (LResponse.StatusCode = IAM4D_HTTP_STATUS_BAD_REQUEST) or
          (LResponse.StatusCode = IAM4D_HTTP_STATUS_NOT_FOUND) then
@@ -640,7 +643,7 @@ begin
       LResponse: IHTTPResponse;
     begin
       LURL := GetInstanceURL(AAlias) + '/export';
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
       EnsureResponseSuccess(LResponse,
         Format('Export service provider metadata of "%s"', [AAlias]), LURL, IAM4D_HTTP_METHOD_GET);
       Result := LResponse.ContentAsString(TEncoding.UTF8);
@@ -659,7 +662,7 @@ begin
       LResponse: IHTTPResponse;
     begin
       LURL := GetMappersURL(AIdentityProviderAlias);
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
       EnsureResponseSuccess(LResponse,
         Format('Get mappers of identity provider "%s"', [AIdentityProviderAlias]), LURL, IAM4D_HTTP_METHOD_GET);
       Result := ParseJSONArray<TIAM4DIdentityProviderMapper>(LResponse.ContentAsString,
@@ -681,7 +684,7 @@ begin
       LJSON: TJSONObject;
     begin
       LURL := GetMappersURL(AIdentityProviderAlias) + '/' + EncodePathSegment(AMapperID);
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
       EnsureResponseSuccess(LResponse, Format('Get identity provider mapper "%s"', [AMapperID]), LURL,
         IAM4D_HTTP_METHOD_GET);
 
@@ -712,7 +715,7 @@ begin
       LPair: TJSONPair;
     begin
       LURL := GetInstanceURL(AIdentityProviderAlias) + '/mapper-types';
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
       EnsureResponseSuccess(LResponse,
         Format('Get mapper types of identity provider "%s"', [AIdentityProviderAlias]), LURL, IAM4D_HTTP_METHOD_GET);
 
@@ -789,7 +792,7 @@ begin
       LURL: string;
     begin
       LURL := GetMappersURL(AIdentityProviderAlias) + '/' + EncodePathSegment(AMapperID);
-      EnsureResponseSuccess(TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodDelete, LURL),
+      EnsureResponseSuccess(AdminExecute(AHTTPClient, sHTTPMethodDelete, LURL),
         Format('Delete identity provider mapper "%s"', [AMapperID]), LURL, IAM4D_HTTP_METHOD_DELETE);
     end);
 end;

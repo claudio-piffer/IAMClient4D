@@ -2,14 +2,18 @@ program IAM4DCryptoTest;
 
 // Crypto provider test: JWS vectors (RFC 7515/7520 + OpenSSL), AES-256-GCM vectors,
 // storage provider and AES token storage, for the provider selected by the defines.
-// Usage: IAM4DCryptoTest [OpenSSL folder]   (folder used by TaurusTLS builds only)
+// Usage: IAM4DCryptoTest [OpenSSL folder] [--unloaded]   (TaurusTLS builds only; --unloaded: OpenSSL
+// never loaded, only the check of TIAM4DOpenSSL after the finalization). The TaurusTLS runs end by
+// unloading OpenSSL under threads using the providers, then loading it again
 
 {$APPTYPE CONSOLE}
 
 {$I IAMClient4D.Config.inc}
 
 uses
+  LateFinalizationU in '..\LateFinalizationU.pas',
   System.SysUtils,
+  System.DateUtils,
   System.JSON,
   System.NetEncoding,
   System.Hash,
@@ -23,6 +27,7 @@ uses
   {$ENDIF}
   IAMClient4D.Core,
   IAMClient4D.Exceptions,
+  IAMClient4D.Common.CryptoUtils,
   IAMClient4D.Storage.Core,
   IAMClient4D.Storage.Crypto.Interfaces,
   IAMClient4D.Storage.Crypto.Factory,
@@ -35,6 +40,7 @@ uses
   IAMClient4D.Security.JWT.Verifiers.ECDSA,
   IAMClient4D.Security.JWT.Verifiers.Universal,
   {$IFDEF IAM4D_CRYPTO_TAURUSTLS}
+  TaurusTLSLoader,
   IAMClient4D.Crypto.TaurusTLS.Common,
   IAMClient4D.Security.Crypto.TaurusTLS,
   {$ENDIF}
@@ -267,6 +273,43 @@ begin
     Result := AProvider.ECDSAVerify(SHA2(AMessage, AHashAlg), AR, AS_, AX, AY, ACurve);
 end;
 
+// Random bytes of the system: counts, a large request (several reads), distinct outputs.
+// Linux runs it twice: getrandom, then getrandom refused after half the buffer (the rest from
+// /dev/urandom, at the right offset: the tail of a large output is not left zero)
+procedure TestSecureRandom(const ASource: string);
+var
+  LOutputs: TArray<TBytes>;
+  I, J: Integer;
+  LDistinct, LNonZero: Boolean;
+begin
+  Writeln('Secure random (', ASource, ')');
+  Check(ASource + ': count 0 rejected', Raises(
+    procedure begin TIAM4DCryptoUtils.GenerateSecureRandomBytes(0); end, EIAM4DCryptoUtilsException));
+  Check(ASource + ': count -1 rejected', Raises(
+    procedure begin TIAM4DCryptoUtils.GenerateSecureRandomBytes(-1); end, EIAM4DCryptoUtilsException));
+  for I in [1, 16, 32, 1024 * 1024] do
+    Check(ASource + ': ' + IntToStr(I) + ' bytes',
+      Length(TIAM4DCryptoUtils.GenerateSecureRandomBytes(I)) = I);
+  LOutputs := [TIAM4DCryptoUtils.GenerateSecureRandomBytes(1024 * 1024)];
+  Check(ASource + ': 1 MiB, first and last 32 bytes not zero',
+    not BytesEqual(Copy(LOutputs[0], 0, 32), Zeros(32)) and
+    not BytesEqual(Copy(LOutputs[0], 1024 * 1024 - 32, 32), Zeros(32)));
+
+  SetLength(LOutputs, 64);
+  LNonZero := True;
+  for I := 0 to High(LOutputs) do
+  begin
+    LOutputs[I] := TIAM4DCryptoUtils.GenerateSecureRandomBytes(32);
+    LNonZero := LNonZero and not BytesEqual(LOutputs[I], Zeros(32));
+  end;
+  LDistinct := True;
+  for I := 0 to High(LOutputs) do
+    for J := I + 1 to High(LOutputs) do
+      LDistinct := LDistinct and not BytesEqual(LOutputs[I], LOutputs[J]);
+  Check(ASource + ': 64 outputs of 32 bytes distinct', LDistinct);
+  Check(ASource + ': no output of 32 bytes all zero', LNonZero);
+end;
+
 procedure TestFactories;
 begin
   Writeln('Factories');
@@ -380,6 +423,118 @@ begin
   // x changed: point no longer on the curve
   LBadPoint := LES.JWK.Replace('"x":"f83O', '"x":"f83P');
   Check('point not on curve', not VerifyVector(LVerifier, LES, LBadPoint, 'ES256'));
+end;
+
+// AJWK with its member AName replaced by the JSON text AJSONValue (empty: member removed)
+function JWKWith(const AJWK, AName, AJSONValue: string): string;
+var
+  LJWK: TJSONObject;
+begin
+  LJWK := TJSONObject.ParseJSONValue(AJWK) as TJSONObject;
+  try
+    LJWK.RemovePair(AName).Free;
+    if AJSONValue <> '' then
+      LJWK.AddPair(AName, TJSONObject.ParseJSONValue(AJSONValue));
+    Result := LJWK.ToJSON;
+  finally
+    LJWK.Free;
+  end;
+end;
+
+function Quoted(const AValue: string): string;
+begin
+  Result := '"' + AValue + '"';
+end;
+
+// Same bytes for a decoder that drops them: the unused bits of the last character set
+function NonCanonicalBase64URL(const AValue: string): string;
+const
+  ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+var
+  LIndex: Integer;
+begin
+  if Length(AValue) mod 4 = 0 then
+    raise Exception.Create('No unused bits in ' + AValue);
+  LIndex := Pos(AValue[High(AValue)], ALPHABET) - 1;
+  Result := AValue.Substring(0, Length(AValue) - 1) + ALPHABET[(LIndex or 1) + 1];
+end;
+
+procedure TestJWKParameters;
+var
+  LProvider: IIAM4DCryptoProvider;
+  LVerifier: IIAM4DJWTSignatureVerifier;
+  LVector: TJWSVector;
+  LName, LN, LX: string;
+
+  function Refused(const AJWK: string): Boolean;
+  begin
+    Result := not VerifyVector(LVerifier, LVector, AJWK, LVector.Alg);
+  end;
+
+  function Member(const AName: string): string;
+  var
+    LJWK: TJSONObject;
+  begin
+    LJWK := TJSONObject.ParseJSONValue(LVector.JWK) as TJSONObject;
+    try
+      Result := LJWK.GetValue<string>(AName);
+    finally
+      LJWK.Free;
+    end;
+  end;
+
+begin
+  Writeln('JWK key type and parameter encoding');
+  Check('canonical base64url accepted', TIAM4DJWKReader.IsCanonicalBase64URL('AQAB') and
+    TIAM4DJWKReader.IsCanonicalBase64URL('AQ') and TIAM4DJWKReader.IsCanonicalBase64URL('AAE') and
+    TIAM4DJWKReader.IsCanonicalBase64URL('-_-_'));
+  Check('empty, 4n+1 characters, padding, other alphabets, unused bits set refused',
+    not TIAM4DJWKReader.IsCanonicalBase64URL('') and not TIAM4DJWKReader.IsCanonicalBase64URL('A') and
+    not TIAM4DJWKReader.IsCanonicalBase64URL('AQ==') and not TIAM4DJWKReader.IsCanonicalBase64URL('A+A/') and
+    not TIAM4DJWKReader.IsCanonicalBase64URL('AQ AB') and not TIAM4DJWKReader.IsCanonicalBase64URL('AB') and
+    not TIAM4DJWKReader.IsCanonicalBase64URL('AAB'));
+
+  LProvider := TIAM4DCryptoProviderFactory.CreateProvider;
+  LVerifier := TUniversalJWTSignatureVerifier.Create(LProvider);
+
+  // RS* and PS* verifiers: 2048-bit n, 342 characters (4 unused bits in the last one)
+  for LVector in TArray<TJWSVector>.Create(FindVector('Leading zero', 'RS256'), FindVector('Leading zero', 'PS256')) do
+  begin
+    LName := LVector.Alg + ' key ';
+    LN := Member('n');
+    Check(LName + 'as published accepted', not Refused(LVector.JWK));
+    Check(LName + 'without kty', Refused(JWKWith(LVector.JWK, 'kty', '')));
+    Check(LName + 'with kty EC', Refused(JWKWith(LVector.JWK, 'kty', '"EC"')));
+    Check(LName + 'with kty rsa (case-sensitive)', Refused(JWKWith(LVector.JWK, 'kty', '"rsa"')));
+    Check(LName + 'with a kty that is not a string', Refused(JWKWith(LVector.JWK, 'kty', '1')));
+    Check(LName + 'n padded', Refused(JWKWith(LVector.JWK, 'n', Quoted(LN + '=='))));
+    Check(LName + 'n with a space', Refused(JWKWith(LVector.JWK, 'n', Quoted(LN.Insert(10, ' ')))));
+    Check(LName + 'n with the unused bits of the last character set',
+      Refused(JWKWith(LVector.JWK, 'n', Quoted(NonCanonicalBase64URL(LN)))));
+    Check(LName + 'n that is a number', Refused(JWKWith(LVector.JWK, 'n', '12345')));
+    Check(LName + 'n missing', Refused(JWKWith(LVector.JWK, 'n', '')));
+    Check(LName + 'e with a space', Refused(JWKWith(LVector.JWK, 'e', '"AQ AB"')));
+    Check(LName + 'e that is a number', Refused(JWKWith(LVector.JWK, 'e', '65537')));
+    Check(LName + 'e in the base64 alphabet', Refused(JWKWith(LVector.JWK, 'e', '"AQAB=="')));
+  end;
+
+  if not LProvider.SupportsAlgorithm('ES256') then
+    Exit;
+
+  // ES* verifier: 32-byte coordinates, 43 characters (2 unused bits in the last one)
+  LVector := FindVector('RFC 7515 A.3', 'ES256');
+  LX := Member('x');
+  Check('ES256 key as published accepted', not Refused(LVector.JWK));
+  Check('ES256 key without kty', Refused(JWKWith(LVector.JWK, 'kty', '')));
+  Check('ES256 key with kty RSA', Refused(JWKWith(LVector.JWK, 'kty', '"RSA"')));
+  Check('ES256 key x padded', Refused(JWKWith(LVector.JWK, 'x', Quoted(LX + '='))));
+  Check('ES256 key x with the unused bits of the last character set',
+    Refused(JWKWith(LVector.JWK, 'x', Quoted(NonCanonicalBase64URL(LX)))));
+  Check('ES256 key y with a space', Refused(JWKWith(LVector.JWK, 'y', Quoted(Member('y').Insert(10, ' ')))));
+  Check('ES256 key x that is a number', Refused(JWKWith(LVector.JWK, 'x', '12345')));
+  Check('ES256 key with a crv that is not a string (object, number, null), no exception',
+    Refused(JWKWith(LVector.JWK, 'crv', '{}')) and Refused(JWKWith(LVector.JWK, 'crv', '256')) and
+    Refused(JWKWith(LVector.JWK, 'crv', 'null')) and Refused(JWKWith(LVector.JWK, 'crv', '')));
 end;
 
 procedure TestAlgorithmNames;
@@ -729,8 +884,8 @@ begin
   Check('fresh IV per encryption', not BytesEqual(LSealed, LProvider.Encrypt(LPlain, LAAD)));
   Check('empty AAD roundtrip', BytesEqual(LProvider.Decrypt(LProvider.Encrypt(LPlain, nil), nil), LPlain));
 
-  // Short plaintexts: the LockBox3 frame is IV seed (8) + plaintext length + tag (32)
-  for I in [0, 1, 7, 8, 15, 16, 17, 33] do
+  // Short plaintexts, around the AES block size (LockBox3 pads to whole blocks)
+  for I in [0, 1, 7, 8, 15, 16, 17, 31, 32, 33] do
     Expect(Format('%d-byte plaintext roundtrip', [I]),
       function: Boolean
       begin
@@ -796,11 +951,111 @@ begin
   end;
 end;
 
+type
+  // Encrypt raises while FailEncrypt is set; the rest goes to the wrapped provider
+  TFailingCryptoProvider = class(TInterfacedObject, IIAM4DStorageCryptoProvider)
+  private
+    FInner: IIAM4DStorageCryptoProvider;
+  public
+    FailEncrypt: Boolean;
+    constructor Create(const AInner: IIAM4DStorageCryptoProvider);
+    function Encrypt(const APlaintext, AAAD: TBytes): TBytes;
+    function Decrypt(const ACiphertext, AAAD: TBytes): TBytes;
+    function GetProviderName: string;
+    function GetAlgorithm: string;
+  end;
+
+constructor TFailingCryptoProvider.Create(const AInner: IIAM4DStorageCryptoProvider);
+begin
+  inherited Create;
+  FInner := AInner;
+end;
+
+function TFailingCryptoProvider.Encrypt(const APlaintext, AAAD: TBytes): TBytes;
+begin
+  if FailEncrypt then
+    raise EInvalidOpException.Create('Test crypto provider: encryption refused');
+  Result := FInner.Encrypt(APlaintext, AAAD);
+end;
+
+function TFailingCryptoProvider.Decrypt(const ACiphertext, AAAD: TBytes): TBytes;
+begin
+  Result := FInner.Decrypt(ACiphertext, AAAD);
+end;
+
+function TFailingCryptoProvider.GetProviderName: string;
+begin
+  Result := FInner.GetProviderName;
+end;
+
+function TFailingCryptoProvider.GetAlgorithm: string;
+begin
+  Result := FInner.GetAlgorithm;
+end;
+
+// Expiry buffer of the AES storage: at most half the lifetime of each token
+procedure TestExpiryBuffer(const AKey, AAAD: TBytes);
+var
+  LStorage: IIAM4DTokenStorage;
+  LTokens: TIAM4DTokens;
+
+  procedure SaveTokens(AAccessLifetime, AAccessLeft, ARefreshLifetime, ARefreshLeft: Integer;
+    const ARefreshToken: string = 'r');
+  begin
+    LTokens := Default(TIAM4DTokens);
+    LTokens.AccessToken := 'a';
+    LTokens.RefreshToken := ARefreshToken;
+    LTokens.ExpiresIn := AAccessLifetime;
+    LTokens.RefreshExpiresIn := ARefreshLifetime;
+    LTokens.AccessTokenExpiry := TDateTime.NowUTC + AAccessLeft / SecsPerDay;
+    LTokens.RefreshTokenExpiry := TDateTime.NowUTC + ARefreshLeft / SecsPerDay;
+    LStorage.SaveTokens(LTokens);
+  end;
+
+begin
+  LStorage := TIAM4DAESMemoryTokenStorageRawKey32.Create(AKey, AAAD, 120);
+  SaveTokens(300, 200, 1800, 200);
+  Check('buffer: lifetime longer than twice the buffer, 200 s left: valid',
+    LStorage.IsAccessTokenValid and LStorage.IsRefreshTokenValid);
+  SaveTokens(300, 100, 1800, 100);
+  Check('buffer: lifetime longer than twice the buffer, 100 s left: stale (whole buffer)',
+    not LStorage.IsAccessTokenValid and not LStorage.IsRefreshTokenValid);
+  SaveTokens(60, 60, 60, 60);
+  Check('buffer: lifetime 60 s, just issued: valid (buffer 30 s)',
+    LStorage.IsAccessTokenValid and LStorage.IsRefreshTokenValid);
+  SaveTokens(60, 25, 60, 25);
+  Check('buffer: lifetime 60 s, 25 s left: stale',
+    not LStorage.IsAccessTokenValid and not LStorage.IsRefreshTokenValid);
+  SaveTokens(0, 100, 0, 100);
+  Check('buffer: lifetime unknown (0), 100 s left: stale (whole buffer)',
+    not LStorage.IsAccessTokenValid and not LStorage.IsRefreshTokenValid);
+  // Without a refresh token its expiry is that of the access token, and so its lifetime
+  SaveTokens(60, 60, 0, 60, '');
+  Check('buffer: no refresh token, lifetime of the access token', LStorage.IsRefreshTokenValid);
+  // InvalidateAccessToken saves the tokens with AccessTokenExpiry 0
+  SaveTokens(60, 60, 60, 60);
+  LTokens.AccessTokenExpiry := 0;
+  LStorage.SaveTokens(LTokens);
+  Check('buffer: access token invalidated (expiry 0): stale', not LStorage.IsAccessTokenValid);
+  LStorage.ClearTokens;
+  Check('buffer: cleared: nothing valid', not LStorage.IsAccessTokenValid and not LStorage.IsRefreshTokenValid);
+
+  Check('TIAM4DTokenExpiry: no buffer, 1 s left: valid',
+    TIAM4DTokenExpiry.IsValid(TDateTime.NowUTC + 1 / SecsPerDay, 300, 0));
+  Check('TIAM4DTokenExpiry: lifetime 10 s, 6 s left: valid',
+    TIAM4DTokenExpiry.IsValid(TDateTime.NowUTC + 6 / SecsPerDay, 10, 120));
+  Check('TIAM4DTokenExpiry: lifetime 10 s, 4 s left: stale',
+    not TIAM4DTokenExpiry.IsValid(TDateTime.NowUTC + 4 / SecsPerDay, 10, 120));
+  Check('TIAM4DTokenExpiry: negative buffer taken as 0, expired 10 s ago: stale',
+    not TIAM4DTokenExpiry.IsValid(TDateTime.NowUTC - 10 / SecsPerDay, 300, -30));
+end;
+
 procedure TestTokenStorage;
 var
   LKey, LAAD: TBytes;
-  LTokens, LLoaded: TIAM4DTokens;
+  LTokens, LOther, LLoaded: TIAM4DTokens;
   LStorage: IIAM4DTokenStorage;
+  LFailing: TFailingCryptoProvider;
 begin
   Writeln('AES token storage');
   LKey := HexToBytes('1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100');
@@ -826,6 +1081,24 @@ begin
   LStorage.SaveTokens(LTokens);
   Check('custom provider roundtrip', LStorage.LoadTokens.AccessToken = LTokens.AccessToken);
 
+  // A save that fails keeps the tokens stored before it (contract of IIAM4DTokenStorage.SaveTokens)
+  LFailing := TFailingCryptoProvider.Create(TIAM4DStorageCryptoProviderFactory.CreateProvider(LKey));
+  LStorage := TIAM4DAESMemoryTokenStorageRawKey32.Create(LFailing, LAAD);
+  LStorage.SaveTokens(LTokens);
+  LOther := LTokens;
+  LOther.AccessToken := 'other.access.token';
+  LOther.AccessTokenExpiry := Now - 1;
+  LFailing.FailEncrypt := True;
+  Check('failed save raises EIAM4DStorageException', Raises(
+    procedure begin LStorage.SaveTokens(LOther) end,
+    EIAM4DStorageException));
+  LFailing.FailEncrypt := False;
+  Check('failed save keeps the previous tokens', LStorage.HasTokens and
+    (LStorage.LoadTokens.AccessToken = LTokens.AccessToken));
+  Check('failed save keeps their validity', LStorage.IsAccessTokenValid and LStorage.IsRefreshTokenValid);
+
+  TestExpiryBuffer(LKey, LAAD);
+
   Check('nil provider rejected', Raises(
     procedure begin TIAM4DAESMemoryTokenStorageRawKey32.Create(IIAM4DStorageCryptoProvider(nil), LAAD) end,
     EIAM4DStorageException));
@@ -835,98 +1108,190 @@ begin
 end;
 
 {$IFDEF MSWINDOWS}
-// The plaintext of a frame failing authentication must not stay in freed memory.
-// The memory manager hands freed blocks of the same size back first: probe them.
+// The plaintext must not stay in freed memory, after a frame failing authentication and after a
+// decryption: the memory manager hands freed blocks of the same size back first, probe them
 procedure TestDecryptWipe;
 const
   PLAIN_SIZE = 1000;
-  BLOCK_SIZE = PLAIN_SIZE + 2 * SizeOf(NativeInt); // dynamic array header + data
+  HEADER_SIZE = 2 * SizeOf(NativeInt); // dynamic array header
   PROBES = 64;
 var
   LProvider: IIAM4DStorageCryptoProvider;
-  LPlain, LSealed: TBytes;
-  LBlocks: array[0..PROBES - 1] of PByte;
-  I, J, LRun: Integer;
-  LFound: Boolean;
+  LPlain, LSealed, LDecrypted: TBytes;
+  // Plaintext, plaintext padded to whole blocks, buffer of a TBytesStream grown by MemoryDelta
+  LSizes: TArray<Integer>;
 
-  // Overwrites the freed blocks of this size class
+  // Overwrites the freed blocks of the size classes probed
   procedure ClearFreedBlocks;
   var
-    K: Integer;
+    LBlocks: array[0..PROBES - 1] of PByte;
+    LSize, K: Integer;
   begin
-    for K := 0 to PROBES - 1 do
+    for LSize in LSizes do
     begin
-      GetMem(LBlocks[K], BLOCK_SIZE);
-      FillChar(LBlocks[K]^, BLOCK_SIZE, 0);
+      for K := 0 to PROBES - 1 do
+      begin
+        GetMem(LBlocks[K], LSize);
+        FillChar(LBlocks[K]^, LSize, 0);
+      end;
+      for K := 0 to PROBES - 1 do
+        FreeMem(LBlocks[K]);
     end;
-    for K := 0 to PROBES - 1 do
-      FreeMem(LBlocks[K]);
+  end;
+
+  // A run of 64 plaintext bytes in a freed block
+  function PlaintextInFreedBlocks: Boolean;
+  var
+    LBlocks: array[0..PROBES - 1] of PByte;
+    LSize, K, J, LRun: Integer;
+  begin
+    Result := False;
+    for LSize in LSizes do
+    begin
+      for K := 0 to PROBES - 1 do
+        GetMem(LBlocks[K], LSize);
+      for K := 0 to PROBES - 1 do
+      begin
+        LRun := 0;
+        for J := 0 to LSize - 1 do
+        begin
+          if LBlocks[K][J] = Ord('P') then
+            Inc(LRun)
+          else
+            LRun := 0;
+          if LRun >= 64 then
+            Result := True;
+        end;
+        FreeMem(LBlocks[K]);
+      end;
+    end;
   end;
 
 begin
   Writeln('Storage plaintext wipe');
+  LSizes := [PLAIN_SIZE + HEADER_SIZE, PLAIN_SIZE + 16 + HEADER_SIZE, 8192 + HEADER_SIZE];
   LProvider := TIAM4DStorageCryptoProviderFactory.CreateProvider(HexToBytes(StringOfChar('7', 64)));
   SetLength(LPlain, PLAIN_SIZE);
   FillChar(LPlain[0], PLAIN_SIZE, Ord('P'));
   LSealed := LProvider.Encrypt(LPlain, nil);
   FillChar(LPlain[0], PLAIN_SIZE, 0);
-  LSealed[High(LSealed)] := LSealed[High(LSealed)] xor $01;
 
+  ClearFreedBlocks;
+  LDecrypted := LProvider.Decrypt(LSealed, nil);
+  Check('decrypted', (Length(LDecrypted) = PLAIN_SIZE) and (LDecrypted[0] = Ord('P')));
+  // Kept allocated: only the buffers of the provider are freed
+  FillChar(LDecrypted[0], Length(LDecrypted), 0);
+  Check('plaintext wiped after a decryption', not PlaintextInFreedBlocks);
+
+  LSealed[High(LSealed)] := LSealed[High(LSealed)] xor $01;
   ClearFreedBlocks;
   Check('tampered tag rejected', Raises(
     procedure begin LProvider.Decrypt(LSealed, nil) end, EIAM4DStorageDecryptionException));
-
-  LFound := False;
-  for I := 0 to PROBES - 1 do
-    GetMem(LBlocks[I], BLOCK_SIZE);
-  for I := 0 to PROBES - 1 do
-  begin
-    LRun := 0;
-    for J := 0 to BLOCK_SIZE - 1 do
-    begin
-      if LBlocks[I][J] = Ord('P') then
-        Inc(LRun)
-      else
-        LRun := 0;
-      if LRun >= 64 then
-        LFound := True;
-    end;
-    FreeMem(LBlocks[I]);
-  end;
-  Check('plaintext wiped after failed authentication', not LFound);
+  Check('plaintext wiped after failed authentication', not PlaintextInFreedBlocks);
 end;
 {$ENDIF}
 
 {$IFDEF IAM4D_CRYPTO_LOCKBOX3}
-{$IFOPT Q+}{$DEFINE TEST_Q_ON}{$Q-}{$ENDIF}
-// The frame starts with the 8-byte CBC IV seed (IV = seed || 8 zero bytes). It must come
-// from the CSPRNG: LockBox3 fills it from its global 64-bit LCG, next = value * 6364136223846793005 + 1
-procedure TestLockBox3IVSeed;
-const
-  LCG_FACTOR: UInt64 = 6364136223846793005;
-var
-  LProvider: IIAM4DStorageCryptoProvider;
-  LPlain, LFrame: TBytes;
-  LSeed, LNext: UInt64;
-  I: Integer;
-  LPredicted: Boolean;
-begin
-  Writeln('LockBox3 storage IV seed');
-  LProvider := TIAM4DStorageCryptoProviderFactory.CreateProvider(HexToBytes(StringOfChar('3', 64)));
-  LPlain := TEncoding.UTF8.GetBytes('iv seed check');
-  LFrame := LProvider.Encrypt(LPlain, nil);
-  Move(LFrame[0], LSeed, SizeOf(LSeed));
-  LPredicted := False;
-  for I := 1 to 8 do
-  begin
-    LFrame := LProvider.Encrypt(LPlain, nil);
-    Move(LFrame[0], LNext, SizeOf(LNext));
-    LPredicted := LPredicted or (LNext = LSeed * LCG_FACTOR + 1);
-    LSeed := LNext;
+type
+  TCBCVector = record
+    Plaintext, Ciphertext: string;
   end;
-  Check('IV seed not predictable from the previous frame', not LPredicted);
+
+const
+  // Standard AES-256-CBC with PKCS#7 padding, from the OpenSSL CLI:
+  //   openssl enc -aes-256-cbc -K <Kenc> -iv <CBC_IV> [-nopad]
+  // Kenc = HMAC-SHA256(key 000102..1f, "enc"), the encryption key of the storage provider
+  CBC_IV = 'f0e1d2c3b4a5968778695a4b3c2d1e0f';
+  CBC_VECTORS: array[0..3] of TCBCVector = (
+    (Plaintext: ''; Ciphertext: 'd5bc8d76fac20003c90db0d600aa1345'),
+    (Plaintext: '69616d3464'; Ciphertext: 'ae02ab354321cf2bd85361897ea84670'),
+    (Plaintext: '30313233343536373839616263646566';
+     Ciphertext: '8925e889f7545a4c2e8031fecbf797dc1a29582e63c929a7fa77748b121c668c'),
+    (Plaintext: '7b226163636573735f746f6b656e223a2265794a2e74657374222c2272223a317d';
+     Ciphertext: '36c38ba4dec18312c3149b332724c22686e31d7839811a8a014b1e7f690f95e5' +
+       '45be7393d7727f1c706cc02ed167637a'));
+  // One block encrypted without padding (-nopad): last bytes 00, 11 and 01 02 are no PKCS#7 padding
+  CBC_BAD_PADDING: array[0..2] of string = (
+    'e7468ce5e05ad9ea561edb9337ddb16a', 'd249228f421fc1df19db944f2868b5ea', 'e89fc92806b0df0ff8876a4343d2bfa9');
+
+// Frame of the LockBox3 storage provider for IV || ciphertext: the tag computed here with Kmac
+function CBCFrame(const AKey32, ACipherWithIV, AAAD: TBytes): TBytes;
+var
+  LKmac, LLenAAD: TBytes;
+  I: Integer;
+begin
+  LKmac := THashSHA2.GetHMACAsBytes(TEncoding.ASCII.GetBytes('mac'), AKey32, THashSHA2.TSHA2Version.SHA256);
+  SetLength(LLenAAD, 8);
+  for I := 0 to 7 do
+    LLenAAD[7 - I] := Byte(UInt64(Length(AAAD)) shr (8 * I));
+  Result := ACipherWithIV + THashSHA2.GetHMACAsBytes(AAAD + ACipherWithIV + LLenAAD, LKmac,
+    THashSHA2.TSHA2Version.SHA256);
 end;
-{$IFDEF TEST_Q_ON}{$Q+}{$ENDIF}
+
+// The frame is IV (16 bytes, CSPRNG) || AES-256-CBC with PKCS#7 padding || tag. Decrypt is
+// checked against OpenSSL; Decrypt(Encrypt(P)) = P then makes Encrypt standard CBC too
+procedure TestLockBox3CBC;
+var
+  LKey, LAAD, LPlain, LFrame: TBytes;
+  LProvider: IIAM4DStorageCryptoProvider;
+  LVector: TCBCVector;
+  LBad: string;
+  LIVs: TArray<TBytes>;
+  I, J: Integer;
+  LDistinct, LFullIV: Boolean;
+begin
+  Writeln('LockBox3 storage: standard AES-256-CBC');
+  LKey := HexToBytes('000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f');
+  LAAD := TEncoding.UTF8.GetBytes('iam4d-aad');
+  LProvider := TIAM4DStorageCryptoProviderFactory.CreateProvider(LKey);
+
+  for LVector in CBC_VECTORS do
+    Expect(Format('OpenSSL vector, %d-byte plaintext', [Length(LVector.Plaintext) div 2]),
+      function: Boolean
+      begin
+        Result := BytesEqual(LProvider.Decrypt(CBCFrame(LKey, HexToBytes(CBC_IV + LVector.Ciphertext), LAAD), LAAD),
+          HexToBytes(LVector.Plaintext));
+      end, True);
+  for LBad in CBC_BAD_PADDING do
+    Check('authentic frame with invalid padding rejected (' + LBad.Substring(28) + ')', Raises(
+      procedure begin LProvider.Decrypt(CBCFrame(LKey, HexToBytes(CBC_IV + LBad), LAAD), LAAD) end,
+      EIAM4DStorageDecryptionException));
+  Check('authentic frame without whole blocks rejected', Raises(
+    procedure
+    begin
+      LProvider.Decrypt(CBCFrame(LKey, HexToBytes(CBC_IV + CBC_VECTORS[1].Ciphertext + '00'), LAAD), LAAD);
+    end,
+    EIAM4DStorageDecryptionException));
+
+  // Frame length: 16 (IV) + padded plaintext (1 to 16 bytes more, whole blocks) + 32 (tag)
+  for I in [0, 1, 15, 16, 17, 31, 32, 33] do
+  begin
+    SetLength(LPlain, I);
+    if I > 0 then
+      FillChar(LPlain[0], I, Ord('x'));
+    LFrame := LProvider.Encrypt(LPlain, LAAD);
+    Expect(Format('frame length of a %d-byte plaintext', [I]),
+      function: Boolean
+      begin
+        Result := (Length(LFrame) = 16 + (I div 16 + 1) * 16 + 32) and BytesEqual(LProvider.Decrypt(LFrame, LAAD), LPlain);
+      end, True);
+  end;
+
+  // 16-byte IVs from the CSPRNG: all different, none with the last 8 bytes zero (LockBox3 format)
+  SetLength(LIVs, 16);
+  LFullIV := True;
+  for I := 0 to High(LIVs) do
+  begin
+    LIVs[I] := Copy(LProvider.Encrypt(LPlain, nil), 0, 16);
+    LFullIV := LFullIV and not BytesEqual(Copy(LIVs[I], 8, 8), Zeros(8));
+  end;
+  LDistinct := True;
+  for I := 0 to High(LIVs) do
+    for J := I + 1 to High(LIVs) do
+      LDistinct := LDistinct and not BytesEqual(LIVs[I], LIVs[J]);
+  Check('IVs of 16 frames all different', LDistinct);
+  Check('IVs random in all 16 bytes', LFullIV);
+end;
 {$ENDIF}
 
 {$IFDEF IAM4D_CRYPTO_TAURUSTLS}
@@ -1237,12 +1602,268 @@ begin
   {$ENDIF}
 end;
 
+{$IFDEF IAM4D_CRYPTO_TAURUSTLS}
+// OpenSSL unloaded by TaurusTLS under threads verifying and encrypting with providers created before:
+// the calls running end, every later one raises EIAM4DOpenSSLException (never an access violation
+// or the exception of an unbound OpenSSL function), the cached keys are freed. Loaded again by
+// EnsureLoaded, the same providers work again
+procedure TestUnload;
+const
+  THREADS = 4;
+var
+  LProvider: IIAM4DCryptoProvider;
+  LVerifier: IIAM4DJWTSignatureVerifier;
+  LStorage: IIAM4DStorageCryptoProvider;
+  LPS, LES, LRS: TJWSVector;
+  LFrame: TBytes;
+  LStop, LDone, LClosed, LOther: Integer;
+  LOtherError: string;
+  LThreads: array[0..THREADS - 1] of TThread;
+  LDoneAtUnload, I: Integer;
+begin
+  Writeln('OpenSSL unloaded by TaurusTLS');
+  LProvider := TIAM4DCryptoProviderFactory.CreateProvider;
+  LVerifier := TUniversalJWTSignatureVerifier.Create(LProvider);
+  LStorage := TIAM4DStorageCryptoProviderFactory.CreateProvider(HexToBytes(StringOfChar('7', 64)));
+  LPS := FindVector('OpenSSL RSA-2048', 'PS256');
+  LES := FindVector('RFC 7515 A.3', 'ES256');
+  LRS := FindVector('RFC 7515 A.2', 'RS256');
+  LFrame := LStorage.Encrypt(TEncoding.UTF8.GetBytes('payload'), nil);
+  Check('before the unload: PS256, ES256 and RS256 verified, keys cached', VerifiedVector(LVerifier, LPS) and
+    VerifiedVector(LVerifier, LES) and VerifiedVector(LVerifier, LRS) and (CacheStats.Count > 0));
+
+  LStop := 0;
+  LDone := 0;
+  LClosed := 0;
+  LOther := 0;
+  LOtherError := '';
+  for I := 0 to THREADS - 1 do
+  begin
+    LThreads[I] := TThread.CreateAnonymousThread(
+      procedure
+      begin
+        while TInterlocked.CompareExchange(LStop, 0, 0) = 0 do
+          try
+            if VerifiedVector(LVerifier, LPS) and VerifiedVector(LVerifier, LES) and
+               VerifiedVector(LVerifier, LRS) and
+               BytesEqual(LStorage.Decrypt(LStorage.Encrypt(LFrame, nil), nil), LFrame) then
+              TInterlocked.Increment(LDone)
+            else
+              raise Exception.Create('wrong result');
+          except
+            on EIAM4DOpenSSLException do
+              TInterlocked.Increment(LClosed);
+            on E: Exception do
+            begin
+              if TInterlocked.Increment(LOther) = 1 then
+                LOtherError := E.ClassName + ': ' + E.Message;
+              Break;
+            end;
+          end;
+      end);
+    LThreads[I].FreeOnTerminate := False;
+    LThreads[I].Start;
+  end;
+  try
+    TThread.Sleep(200);
+    GetOpenSSLLoader.Unload;
+    LDoneAtUnload := TInterlocked.CompareExchange(LDone, 0, 0);
+    TThread.Sleep(200);
+  finally
+    TInterlocked.Exchange(LStop, 1);
+    for I := 0 to THREADS - 1 do
+    begin
+      LThreads[I].WaitFor;
+      LThreads[I].Free;
+    end;
+  end;
+  Check('threads: no other exception ' + LOtherError, LOther = 0);
+  Check(Format('threads: calls done before the unload (%d), refused after it (%d)', [LDone, LClosed]),
+    (LDone > 0) and (LClosed > 0));
+  // A thread counts its loop after its last call left: at most one count each after the unload
+  Check(Format('threads: no call done after the unload returned (%d counted later)',
+    [LDone - LDoneAtUnload]), LDone - LDoneAtUnload <= THREADS);
+
+  Check('verification raises EIAM4DOpenSSLException (PS256, ES256, RS256)',
+    Raises(procedure begin VerifiedVector(LVerifier, LPS) end, EIAM4DOpenSSLException) and
+    Raises(procedure begin VerifiedVector(LVerifier, LES) end, EIAM4DOpenSSLException) and
+    Raises(procedure begin VerifiedVector(LVerifier, LRS) end, EIAM4DOpenSSLException));
+  Check('Encrypt and Decrypt raise EIAM4DOpenSSLException',
+    Raises(procedure begin LStorage.Encrypt(LFrame, nil) end, EIAM4DOpenSSLException) and
+    Raises(procedure begin LStorage.Decrypt(LFrame, nil) end, EIAM4DOpenSSLException));
+  Check('cached keys freed at the unload', CacheStats.Count = 0);
+  Check('ClearKeyCache, KeyCacheCapacity and LastErrorMessage raise nothing', not Raises(
+    procedure
+    begin
+      TIAM4DTaurusTLSCryptoProvider.ClearKeyCache;
+      TIAM4DTaurusTLSCryptoProvider.KeyCacheCapacity := 4;
+      TIAM4DOpenSSL.LastErrorMessage;
+    end, Exception));
+
+  // Loaded again (the lifecycle action opens the calls): the providers created before work again
+  Check('EnsureLoaded loads OpenSSL again', not Raises(procedure begin TIAM4DOpenSSL.EnsureLoaded end, Exception) and
+    GetOpenSSLLoader.IsLoaded and (TIAM4DOpenSSL.VersionNumber >= IAM4D_OPENSSL_MIN_VERSION));
+  Check('loaded again: PS256, ES256 and RS256 verified by the provider created before, keys cached',
+    VerifiedVector(LVerifier, LPS) and VerifiedVector(LVerifier, LES) and VerifiedVector(LVerifier, LRS) and
+    (CacheStats.Count > 0));
+  Check('loaded again: a frame of before decrypted, a new one encrypted',
+    BytesEqual(LStorage.Decrypt(LFrame, nil), TEncoding.UTF8.GetBytes('payload')) and
+    BytesEqual(LStorage.Decrypt(LStorage.Encrypt(LFrame, nil), nil), LFrame));
+  Check('loaded again: a new provider', TIAM4DCryptoProviderFactory.CreateProvider <> nil);
+end;
+
+// A call that does not leave within the wait of the unload: the cached keys, of the OpenSSL unloaded,
+// are never handed out after a load. While the call is inside a load leaves the calls closed; once
+// it has left, a load or EnsureLoaded drops the keys and opens the calls, or a later unload drops them
+procedure TestUnloadStuckCall;
+var
+  LVerifier: IIAM4DJWTSignatureVerifier;
+  LPS, LES: TJWSVector;
+  LInside, LRelease: TEvent;
+  LThread: TThread;
+  LBase: TIAM4DKeyCacheStats;
+  LWatch: TStopwatch;
+
+  // A thread that enters the OpenSSL calls and stays until released
+  procedure StartStuckCall;
+  begin
+    LInside.ResetEvent;
+    LRelease.ResetEvent;
+    LThread := TThread.CreateAnonymousThread(
+      procedure
+      begin
+        TIAM4DOpenSSL.EnterCalls;
+        try
+          LInside.SetEvent;
+          LRelease.WaitFor(INFINITE);
+        finally
+          TIAM4DOpenSSL.LeaveCalls;
+        end;
+      end);
+    LThread.FreeOnTerminate := False;
+    LThread.Start;
+    LInside.WaitFor(INFINITE);
+  end;
+
+  procedure EndStuckCall;
+  begin
+    LRelease.SetEvent;
+    LThread.WaitFor;
+    FreeAndNil(LThread);
+  end;
+
+  procedure CacheKeys(const ALabel: string);
+  begin
+    Check(ALabel + ': PS256 and ES256 verified, keys cached', VerifiedVector(LVerifier, LPS) and
+      VerifiedVector(LVerifier, LES) and (CacheStats.Count >= 2));
+  end;
+
+  // A stuck call over the whole wait of the unload (3 s): the cache is not freed
+  procedure UnloadWithStuckCall(const ALabel: string);
+  begin
+    StartStuckCall;
+    LWatch := TStopwatch.StartNew;
+    GetOpenSSLLoader.Unload;
+    Check(Format('%s: the unload waited for the call (%d ms), the keys stay', [ALabel, LWatch.ElapsedMilliseconds]),
+      (LWatch.ElapsedMilliseconds >= 2900) and not GetOpenSSLLoader.IsLoaded and (CacheStats.Count >= 2));
+  end;
+
+begin
+  Writeln('OpenSSL unloaded with a call that does not leave');
+  LVerifier := TUniversalJWTSignatureVerifier.Create(TIAM4DCryptoProviderFactory.CreateProvider);
+  LPS := FindVector('OpenSSL RSA-2048', 'PS256');
+  LES := FindVector('RFC 7515 A.3', 'ES256');
+  LInside := TEvent.Create(nil, True, False, '');
+  LRelease := TEvent.Create(nil, True, False, '');
+  LThread := nil;
+  try
+    // The call leaves before the load: the load drops the keys and opens the calls
+    CacheKeys('before the unload');
+    UnloadWithStuckCall('call left before the load');
+    EndStuckCall;
+    Check('call left: EnsureLoaded loads OpenSSL and opens the calls',
+      not Raises(procedure begin TIAM4DOpenSSL.EnsureLoaded end, Exception) and GetOpenSSLLoader.IsLoaded);
+    Check('call left: the keys of the OpenSSL unloaded are dropped', CacheStats.Count = 0);
+    LBase := CacheStats;
+    Check('call left: PS256 and ES256 verified with keys decoded again',
+      VerifiedVector(LVerifier, LPS) and VerifiedVector(LVerifier, LES) and (CacheMissesSince(LBase) = 2));
+
+    // The call is still inside at the load: the calls stay closed, the keys stay; once the call has
+    // left, EnsureLoaded drops them and opens the calls, with no other unload
+    CacheKeys('loaded again');
+    UnloadWithStuckCall('call still inside at the load');
+    Check('call inside: EnsureLoaded loads OpenSSL, the calls stay closed (EIAM4DOpenSSLException)',
+      Raises(procedure begin TIAM4DOpenSSL.EnsureLoaded end, EIAM4DOpenSSLException) and
+      GetOpenSSLLoader.IsLoaded);
+    Check('call inside: verification raises EIAM4DOpenSSLException, the keys stay',
+      Raises(procedure begin VerifiedVector(LVerifier, LPS) end, EIAM4DOpenSSLException) and
+      (CacheStats.Count >= 2));
+    EndStuckCall;
+    Check('call inside, then left: EnsureLoaded opens the calls',
+      not Raises(procedure begin TIAM4DOpenSSL.EnsureLoaded end, Exception) and GetOpenSSLLoader.IsLoaded);
+    Check('call inside, then left: the keys of the OpenSSL unloaded are dropped', CacheStats.Count = 0);
+    LBase := CacheStats;
+    Check('call inside, then left: PS256 and ES256 verified with keys decoded again',
+      VerifiedVector(LVerifier, LPS) and VerifiedVector(LVerifier, LES) and (CacheMissesSince(LBase) = 2));
+
+    // The call leaves after the load and OpenSSL is unloaded before any later EnsureLoaded: that
+    // unload drops the keys, and the next load opens the calls
+    CacheKeys('opened again');
+    UnloadWithStuckCall('call inside at the load, unloaded again');
+    Check('call inside, unloaded again: EnsureLoaded loads OpenSSL, the calls stay closed',
+      Raises(procedure begin TIAM4DOpenSSL.EnsureLoaded end, EIAM4DOpenSSLException) and
+      GetOpenSSLLoader.IsLoaded);
+    EndStuckCall;
+    GetOpenSSLLoader.Unload;
+    Check('call left, unloaded again: the keys are dropped', CacheStats.Count = 0);
+    Check('loaded again: the calls open',
+      not Raises(procedure begin TIAM4DOpenSSL.EnsureLoaded end, Exception) and GetOpenSSLLoader.IsLoaded);
+    LBase := CacheStats;
+    Check('loaded again: PS256 and ES256 verified with keys decoded again',
+      VerifiedVector(LVerifier, LPS) and VerifiedVector(LVerifier, LES) and (CacheMissesSince(LBase) = 2));
+  finally
+    if Assigned(LThread) then
+      EndStuckCall;
+    LRelease.Free;
+    LInside.Free;
+  end;
+end;
+
+// TIAM4DOpenSSL after its finalization, as a thread that outlives it: loaded and unloaded before, or
+// never loaded, EnsureLoaded raises EIAM4DOpenSSLException and loads nothing
+procedure CheckOpenSSLAfterFinalization;
+begin
+  TLateFinalization.Run('TIAM4DOpenSSL after its finalization',
+    procedure
+    begin
+      TLateFinalization.Check(Raises(procedure begin TIAM4DOpenSSL.EnsureLoaded end, EIAM4DOpenSSLException),
+        'EnsureLoaded raises EIAM4DOpenSSLException');
+    end);
+end;
+{$ENDIF}
+
+{$IFDEF IAM4D_CRYPTO_TAURUSTLS}
+var
+  LUnloaded: Boolean;
+  LParam: Integer;
+{$ENDIF}
+
 begin
   ReportMemoryLeaksOnShutdown := True;
   try
     {$IFDEF IAM4D_CRYPTO_TAURUSTLS}
-    if ParamCount > 0 then
-      TIAM4DOpenSSL.LibraryPath := ParamStr(1);
+    LUnloaded := False;
+    for LParam := 1 to ParamCount do
+      if ParamStr(LParam) = '--unloaded' then
+        LUnloaded := True
+      else
+        TIAM4DOpenSSL.LibraryPath := ParamStr(LParam);
+    CheckOpenSSLAfterFinalization;
+    if LUnloaded then
+    begin
+      Writeln('OpenSSL not loaded: only the check after the finalization');
+      Exit;
+    end;
     {$ENDIF}
 
     Writeln('Provider: ', TIAM4DCryptoProviderFactory.GetDefaultProviderName,
@@ -1251,10 +1872,20 @@ begin
     Writeln('OpenSSL: ', TIAM4DOpenSSL.VersionText);
     {$ENDIF}
 
+    TestSecureRandom('system');
+    {$IFDEF LINUX}
+    TIAM4DCryptoUtils.TestRefuseGetRandom := True;
+    try
+      TestSecureRandom('getrandom refused');
+    finally
+      TIAM4DCryptoUtils.TestRefuseGetRandom := False;
+    end;
+    {$ENDIF}
     TestFactories;
     TestExpectedAlgorithms;
     TestJWSVectors;
     TestKeyConfusion;
+    TestJWKParameters;
     TestAlgorithmNames;
     TestRSAKeys;
     TestRSAMinimumSize;
@@ -1265,12 +1896,14 @@ begin
     TestDecryptWipe;
     {$ENDIF}
     {$IFDEF IAM4D_CRYPTO_LOCKBOX3}
-    TestLockBox3IVSeed;
+    TestLockBox3CBC;
     {$ENDIF}
     TestTokenStorage;
     TestConcurrency;
     {$IFDEF IAM4D_CRYPTO_TAURUSTLS}
     TestKeyCache;
+    TestUnload;
+    TestUnloadStuckCall;
     {$ENDIF}
 
     Writeln(Format('Passed: %d  Failed: %d', [GPassed, GFailed]));

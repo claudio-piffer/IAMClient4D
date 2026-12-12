@@ -1,7 +1,7 @@
 unit Calculator.Presentation.Security;
 
 { Presentation layer, shared by both servers: the roles of the API and the
-  bridge from the token validated by IAMClient4D to the application layer. }
+  bridge from the user of IAMClient4D (Context.IAMUser) to the application layer. }
 
 interface
 
@@ -15,7 +15,7 @@ const
   ROLE_CALCULATOR_ADVANCED = 'calculator-advanced';
 
 type
-  /// <summary>Who the token says the caller is (GET /api/me).</summary>
+  /// <summary>The user of the caller (GET /api/me).</summary>
   TUserProfile = class
   private
     FSubject: string;
@@ -44,7 +44,8 @@ type
 
 /// <summary>
 /// The authenticated caller. Raises 401 (with a WWW-Authenticate challenge)
-/// when the request carries no valid token.
+/// when the request carries no valid token, 403 when its user cannot be read
+/// (a token of no person, e.g. client credentials), 503 when UserInfo fails.
 /// </summary>
 function CallerOf(const AContext: TWebContext): TCaller;
 
@@ -59,19 +60,17 @@ implementation
 uses
   System.SysUtils,
   System.DateUtils,
+  IAMClient4D.User,
   IAMClient4D.DMVC.Helpers;
 
 function CallerOf(const AContext: TWebContext): TCaller;
 var
-  LUserName: string;
+  LUser: IIAM4DUser;
 begin
   AContext.RequireAuthentication;
-  LUserName := AContext.JWT.PreferredUsername;
-  if LUserName.IsEmpty then
-    LUserName := AContext.JWT.Email;
-  if LUserName.IsEmpty then
-    LUserName := AContext.JWT.Subject;
-  Result := TCaller.Create(AContext.JWT.Subject, LUserName);
+  // The user of the library: access token or UserInfo, as the configuration says
+  LUser := AContext.IAMUser;
+  Result := TCaller.Create(LUser.Sub, LUser.Username.ValueOrDefault);
 end;
 
 function CallerWithRole(const AContext: TWebContext; const ARole: string): TCaller;
@@ -82,19 +81,22 @@ end;
 
 function UserProfileOf(const AContext: TWebContext): TUserProfile;
 var
-  LCaller: TCaller;
+  LUser: IIAM4DUser;
 begin
-  LCaller := CallerOf(AContext);
+  AContext.RequireAuthentication;
+  // Access token or UserInfo, as the configuration says (401/403/503 when it cannot be read)
+  LUser := AContext.IAMUser;
   Result := TUserProfile.Create;
-  Result.Subject := LCaller.Subject;
-  Result.UserName := LCaller.UserName;
-  Result.Name := AContext.JWT.Name;
-  Result.Email := AContext.JWT.Email;
+  Result.Subject := LUser.Sub;
+  Result.UserName := LUser.Username.ValueOrDefault;
+  Result.Name := LUser.FullName.ValueOrDefault;
+  Result.Email := LUser.Email.ValueOrDefault;
+  Result.Roles := LUser.Roles;
+  Result.CanUseCalculator := LUser.HasRole(ROLE_CALCULATOR_USER);
+  Result.CanUseAdvanced := LUser.HasRole(ROLE_CALCULATOR_ADVANCED);
+  // Data of the token, not of the person
   Result.ClientId := AContext.JWT.AuthorizedParty;
-  Result.Roles := AContext.LoggedUser.Roles.ToArray;
   Result.ExpiresAt := DateToISO8601(AContext.JWT.ExpirationTime, True);
-  Result.CanUseCalculator := AContext.LoggedUser.Roles.Contains(ROLE_CALCULATOR_USER);
-  Result.CanUseAdvanced := AContext.LoggedUser.Roles.Contains(ROLE_CALCULATOR_ADVANCED);
 end;
 
 end.

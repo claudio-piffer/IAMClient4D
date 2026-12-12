@@ -30,6 +30,23 @@ const
   // Valid, subject whose application roles cannot be loaded
   TEST_ROLES_DOWN_TOKEN = 'good-rolesdown';
   TEST_ROLES_DOWN_SUBJECT = 'u-rolesdown';
+  // Valid, no data of the person (identifiers and roles only): Context.IAMUser needs UserInfo
+  TEST_NO_PROFILE_TOKEN = 'good-noprofile';
+  // Valid token with username, given and family name: the default required properties of ulmAuto
+  TEST_PERSON_TOKEN = 'good-person';
+  // Valid, oid but no sub: its UserInfo answer cannot be checked
+  TEST_NO_SUB_TOKEN = 'good-nosub';
+  // Valid, e-mail but no preferred_username: the username comes from UserInfo, never the e-mail
+  TEST_EMAIL_ONLY_TOKEN = 'good-emailonly';
+  // Valid, same user, another client (azp mobile-client) with the openid scope only: its UserInfo has
+  // no fiscal_code
+  TEST_OTHER_CLIENT_TOKEN = 'good-otherclient';
+  // Valid, the scopes of TEST_VALID_TOKEN in another order, one repeated
+  TEST_REORDERED_SCOPES_TOKEN = 'good-reorderedscopes';
+  // Valid, custom claims of every JSON type, a dotted name, exp with a fraction
+  TEST_ODD_CLAIMS_TOKEN = 'good-oddclaims';
+  // Valid, client credentials of an identity provider without sub and username: azp only
+  TEST_SERVICE_TOKEN = 'good-service';
 
 type
   /// <summary>
@@ -107,6 +124,59 @@ begin
     AClaims := ValidPayload(True, TEST_ISSUER, 'u-123', '"broken":"not an object","nullclient":null,')
   else if AToken = TEST_ROLES_DOWN_TOKEN then
     AClaims := ValidPayload(True, TEST_ISSUER, TEST_ROLES_DOWN_SUBJECT, '')
+  else if AToken = TEST_PERSON_TOKEN then
+  begin
+    AClaims := ValidPayload(True, TEST_ISSUER, 'u-123', '');
+    AClaims.AddPair('given_name', 'Maria');
+    AClaims.AddPair('family_name', 'Bianchi');
+  end
+  else if AToken = TEST_EMAIL_ONLY_TOKEN then
+  begin
+    AClaims := ValidPayload(True, TEST_ISSUER, 'u-123', '');
+    AClaims.RemovePair('preferred_username').Free;
+  end
+  else if AToken = TEST_OTHER_CLIENT_TOKEN then
+  begin
+    AClaims := ValidPayload(True, TEST_ISSUER, 'u-123', '');
+    AClaims.RemovePair('azp').Free;
+    AClaims.AddPair('azp', 'mobile-client');
+    AClaims.RemovePair('scope').Free;
+    AClaims.AddPair('scope', 'openid');
+  end
+  else if AToken = TEST_REORDERED_SCOPES_TOKEN then
+  begin
+    AClaims := ValidPayload(True, TEST_ISSUER, 'u-123', '');
+    AClaims.RemovePair('scope').Free;
+    AClaims.AddPair('scope', 'read  profile openid profile');
+  end
+  else if AToken = TEST_ODD_CLAIMS_TOKEN then
+  begin
+    AClaims := ValidPayload(True, TEST_ISSUER, 'u-123', '');
+    AClaims.RemovePair('exp').Free;
+    AClaims.AddPair('exp', TJSONNumber.Create(DateTimeToUnix(TDateTime.NowUTC) + 600.5));
+    AClaims.AddPair('arr', TJSONArray.Create(TJSONString.Create('x'), TJSONString.Create('y')));
+    AClaims.AddPair('nul', TJSONNull.Create);
+    AClaims.AddPair('a.b', 'flat');
+    AClaims.AddPair('a', TJSONObject.Create(TJSONPair.Create('b', 'nested')));
+    AClaims.AddPair('dec', TJSONNumber.Create(1.5));
+    AClaims.AddPair('istr', '42');
+    AClaims.AddPair('bigint', TJSONNumber.Create(Int64(3000000000)));
+    AClaims.AddPair('when', TJSONNumber.Create(1700000000.9));
+    // 1960-01-01: before 1970
+    AClaims.AddPair('born', TJSONNumber.Create(-315619200));
+  end
+  else if AToken = TEST_SERVICE_TOKEN then
+    AClaims := TJSONObject.ParseJSONValue('{"iss":"' + TEST_ISSUER + '","aud":"' + TEST_AUDIENCE +
+      '","azp":"svc-client","exp":' + IntToStr(DateTimeToUnix(TDateTime.NowUTC) + 600) + '}') as TJSONObject
+  else if AToken = TEST_NO_SUB_TOKEN then
+  begin
+    AClaims := ValidPayload(True, TEST_ISSUER, 'u-123', '');
+    AClaims.RemovePair('sub').Free;
+  end
+  else if AToken = TEST_NO_PROFILE_TOKEN then
+    AClaims := TJSONObject.ParseJSONValue('{"sub":"u-123","iss":"' + TEST_ISSUER + '","aud":"' + TEST_AUDIENCE +
+      '","azp":"web-client","exp":' + IntToStr(DateTimeToUnix(TDateTime.NowUTC) + 600) +
+      ',"scope":"openid","realm_access":{"roles":["user"]}}') as TJSONObject
   else if AToken = TEST_NO_CLAIMS_TOKEN then
     // True without claims: what a broken custom validator may answer
   else

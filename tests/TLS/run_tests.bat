@@ -5,7 +5,7 @@ rem Usage: run_tests.bat [Win32^|Win64^|Linux64]   (default Win64)
 rem Windows: OpenSSL from OPENSSL_DIR (default C:\OpenSSL4-<platform>, then C:\OpenSSL3-<platform>).
 rem Linux64 runs through WSL with the distribution OpenSSL; without WSL it only builds.
 rem Set RSVARS to the rsvars.bat of a different RAD Studio installation.
-rem Set TAURUSTLS_SOURCE when TaurusTLS\Source is not under src\Lib (e.g. git worktrees).
+rem Set TAURUSTLS_SOURCE to another TaurusTLS Source folder (default src\Lib\TaurusTLS\Source of the repository, the submodule).
 setlocal
 set "TEST_PLATFORM=%~1"
 if "%TEST_PLATFORM%"=="" set "TEST_PLATFORM=Win64"
@@ -43,8 +43,9 @@ if errorlevel 1 (
   exit /b 0
 )
 pushd "%TEST_BIN%"
+rem wsl.exe returns -1 when it cannot start the test: "if errorlevel 1" alone would miss it
 wsl.exe -- ./IAM4DTLSTest
-if errorlevel 1 set TEST_FAILED=1
+if errorlevel 1 (set TEST_FAILED=1) else if not errorlevel 0 set TEST_FAILED=1
 popd
 
 :summary

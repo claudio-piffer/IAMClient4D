@@ -20,6 +20,7 @@ uses
   System.DateUtils,
   System.NetEncoding,
   System.Generics.Collections,
+  System.Threading,
   IdContext,
   IdCustomHTTPServer,
   IdHTTPServer,
@@ -29,7 +30,8 @@ uses
   IAMClient4D.Security.Core,
   IAMClient4D.Security.JWT,
   IAMClient4D.Security.JWT.JWKS,
-  JWTTestVectorsU in 'JWTTestVectorsU.pas';
+  JWTTestVectorsU in 'JWTTestVectorsU.pas',
+  AllocFailureU in '..\AllocFailureU.pas';
 
 const
   TEST_PORT = 18781;
@@ -56,6 +58,7 @@ type
     FJWKSDelayMs: Integer;
     FJWKSDelayPrefix: string;
     FJWKSStatus: Integer;
+    FJWKSPadding: Integer;
     FIssuerMode: TDiscoveryIssuerMode;
     FIssuer: string;
     procedure CommandGet(AContext: TIdContext; ARequestInfo: TIdHTTPRequestInfo;
@@ -69,6 +72,8 @@ type
     /// <summary>Delays the JWKS responses whose path starts with APathPrefix (empty: all).</summary>
     procedure SetJWKSDelay(AMs: Integer; const APathPrefix: string = '');
     procedure SetJWKSStatus(AStatus: Integer);
+    /// <summary>Adds a member of ABytes characters to the JWKS documents (0: none).</summary>
+    procedure SetJWKSPadding(ABytes: Integer);
     /// <summary>issuer of the discovery documents: the realm URL, AIssuer (dimCustom) or none.</summary>
     procedure SetDiscoveryIssuer(AMode: TDiscoveryIssuerMode; const AIssuer: string = '');
     function Count(const APath: string): Integer;
@@ -84,6 +89,26 @@ type
     function Verify(const ASigningInput: string; const ASignatureBytes: TBytes;
       const APublicKeyJWK: TJSONObject; const AAlg: string): Boolean;
     function GetSupportedAlgorithms: TArray<string>;
+  end;
+
+  /// <summary>
+  /// Verifier that holds a validation inside the signature check: Entered is set when Verify is
+  /// reached, which then waits for Release. Accepts every signature.
+  /// </summary>
+  TBlockingVerifier = class(TInterfacedObject, IIAM4DJWTSignatureVerifier)
+  private
+    FEntered: TEvent;
+    FRelease: TEvent;
+    FCalls: Integer;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function Verify(const ASigningInput: string; const ASignatureBytes: TBytes;
+      const APublicKeyJWK: TJSONObject; const AAlg: string): Boolean;
+    function GetSupportedAlgorithms: TArray<string>;
+    property Entered: TEvent read FEntered;
+    property Release: TEvent read FRelease;
+    property Calls: Integer read FCalls;
   end;
 
 var
@@ -124,7 +149,7 @@ procedure TFakeIdP.CommandGet(AContext: TIdContext; ARequestInfo: TIdHTTPRequest
   AResponseInfo: TIdHTTPResponseInfo);
 var
   LPath, LRealmBase, LKeys, LDelayPrefix, LIssuer: string;
-  LCount, LDelay, LStatus: Integer;
+  LCount, LDelay, LStatus, LPadding: Integer;
   LIssuerMode: TDiscoveryIssuerMode;
 begin
   LPath := ARequestInfo.Document;
@@ -137,6 +162,7 @@ begin
     LDelay := FJWKSDelayMs;
     LDelayPrefix := FJWKSDelayPrefix;
     LStatus := FJWKSStatus;
+    LPadding := FJWKSPadding;
     LIssuerMode := FIssuerMode;
     LIssuer := FIssuer;
   finally
@@ -163,7 +189,9 @@ begin
     if (LDelay > 0) and ((LDelayPrefix = '') or LPath.StartsWith(LDelayPrefix)) then
       Sleep(LDelay);
     AResponseInfo.ResponseNo := LStatus;
-    if LStatus = 200 then
+    if (LStatus = 200) and (LPadding > 0) then
+      AResponseInfo.ContentText := '{"keys":[' + LKeys + '],"padding":"' + StringOfChar('x', LPadding) + '"}'
+    else if LStatus = 200 then
       AResponseInfo.ContentText := '{"keys":[' + LKeys + ']}'
     else
       AResponseInfo.ContentText := '{"error":"unavailable"}';
@@ -184,6 +212,7 @@ begin
     FJWKSDelayMs := 0;
     FJWKSDelayPrefix := '';
     FJWKSStatus := 200;
+    FJWKSPadding := 0;
     FIssuerMode := dimRealm;
     FIssuer := '';
   finally
@@ -233,6 +262,16 @@ begin
   end;
 end;
 
+procedure TFakeIdP.SetJWKSPadding(ABytes: Integer);
+begin
+  FLock.Enter;
+  try
+    FJWKSPadding := ABytes;
+  finally
+    FLock.Leave;
+  end;
+end;
+
 function TFakeIdP.Count(const APath: string): Integer;
 begin
   FLock.Enter;
@@ -269,6 +308,35 @@ end;
 function TKeyIdentityVerifier.GetSupportedAlgorithms: TArray<string>;
 begin
   Result := ['RS256'];
+end;
+
+{ TBlockingVerifier }
+
+constructor TBlockingVerifier.Create;
+begin
+  inherited Create;
+  FEntered := TEvent.Create(nil, True, False, '');
+  FRelease := TEvent.Create(nil, True, False, '');
+end;
+
+destructor TBlockingVerifier.Destroy;
+begin
+  FEntered.Free;
+  FRelease.Free;
+  inherited;
+end;
+
+function TBlockingVerifier.Verify(const ASigningInput: string; const ASignatureBytes: TBytes;
+  const APublicKeyJWK: TJSONObject; const AAlg: string): Boolean;
+begin
+  TInterlocked.Increment(FCalls);
+  FEntered.SetEvent;
+  Result := FRelease.WaitFor(10000) = wrSignaled;
+end;
+
+function TBlockingVerifier.GetSupportedAlgorithms: TArray<string>;
+begin
+  Result := ['RS256', 'PS256'];
 end;
 
 { Helpers }
@@ -490,6 +558,35 @@ begin
     B64(Format('{"iss":"%s","aud":"%s","sub":"x","exp":4070908800}', [TEST_ISSUER, TEST_AUDIENCE])) + '.' +
     B64('not a signature');
   Check(Rejected(LValidator, LToken, 'crit lists extensions'), 'header crit refused (RFC 7515 4.1.11)');
+
+  // Duplicate names (RFC 7515 4, RFC 7519 4), checked before the signature
+  LToken := B64(Format('{"alg":"RS256","typ":"JWT","kid":"%s","alg":"HS256"}', [KID_1])) + '.' +
+    B64(Format('{"iss":"%s","aud":"%s","sub":"x","exp":4070908800}', [TEST_ISSUER, TEST_AUDIENCE])) + '.' +
+    B64('not a signature');
+  Check(Rejected(LValidator, LToken, 'JWT header has the name "alg" more than once'), 'duplicate header alg refused');
+  LToken := B64(Format('{"alg":"RS256","typ":"JWT","kid":"%s"}', [KID_1])) + '.' +
+    B64(Format('{"iss":"%s","aud":"%s","sub":"x","exp":4070908800,"roles":["user"],"roles":["admin"]}',
+    [TEST_ISSUER, TEST_AUDIENCE])) + '.' + B64('not a signature');
+  Check(Rejected(LValidator, LToken, 'JWT payload has the name "roles" more than once'),
+    'duplicate claim refused');
+  LToken := B64(Format('{"alg":"RS256","typ":"JWT","kid":"%s"}', [KID_1])) + '.' +
+    B64(Format('{"iss":"%s","aud":"%s","sub":"x","exp":4070908800,' +
+    '"resource_access":{"app":{"roles":["user"]}},"x":[{"a":1,"a":2}]}', [TEST_ISSUER, TEST_AUDIENCE])) + '.' +
+    B64('not a signature');
+  Check(Rejected(LValidator, LToken, 'JWT payload has the name "a" more than once'),
+    'duplicate name in an object of an array refused');
+  LToken := B64(Format('{"alg":"RS256","typ":"JWT","kid":"%s"}', [KID_1])) + '.' +
+    B64(Format('{"iss":"%s","aud":"%s","sub":"x","exp":4070908800,' +
+    '"realm_access":{"roles":["user"],"roles":["admin"]}}', [TEST_ISSUER, TEST_AUDIENCE])) + '.' +
+    B64('not a signature');
+  Check(Rejected(LValidator, LToken, 'JWT payload has the name "roles" more than once'),
+    'duplicate name in a nested object refused');
+  // Names differing only in case are distinct; the same name in two objects is no duplicate
+  LToken := B64(Format('{"alg":"RS256","typ":"JWT","kid":"%s"}', [KID_1])) + '.' +
+    B64(Format('{"iss":"%s","aud":"%s","sub":"x","exp":4070908800,"roles":["user"],"Roles":["admin"],' +
+    '"realm_access":{"roles":["user"]}}', [TEST_ISSUER, TEST_AUDIENCE])) + '.' + B64('not a signature');
+  Check((not Validate(LValidator, LToken, LError)) and not LError.Contains('more than once'),
+    'roles and Roles, roles in two objects: refused only for the signature (' + LError + ')');
 
   // Strings that decode to the same bytes as the signed token
   Check(Rejected(LValidator, TOKEN_RS256 + '==', 'base64url without padding'), 'padding refused');
@@ -738,7 +835,7 @@ begin
   // Its failure recorded before the next check
   Sleep(200);
   Check(Accepted(LValidator, TOKEN_RS256), 'expired key served again');
-  Expect('JWKS requests (no retry within the interval)', GIdP.Count(TEST_JWKS), 2);
+  Expect('JWKS requests (no retry within the 1 second backoff)', GIdP.Count(TEST_JWKS), 2);
 
   // Endpoint back, slow: one refresh, the other threads use the expired key meanwhile
   GIdP.SetJWKSStatus(200);
@@ -822,6 +919,60 @@ begin
 
   LValidator := nil;
   LProvider := nil;
+end;
+
+// The background refresh of an expired key cannot start (no memory for its task): the expired key
+// is served all the same, and the refresh is tried again after the backoff
+procedure TestStaleKeyWhenRefreshNotStarted;
+var
+  LProviderObj: TIAM4DJWKSProvider;
+  LProvider: IIAM4DJWKSProvider;
+  LKey: TJSONObject;
+  LRefused, LJWKS, I: Integer;
+  LHeld: TArray<ITask>;
+begin
+  GIdP.Reset(JWK_1);
+  LProviderObj := TIAM4DJWKSProvider.Create(HTTPConfig);
+  LProvider := LProviderObj;
+  LProvider.SetCacheTTL(1);
+  LProviderObj.SetMinRefreshIntervalSeconds(1);
+  LProvider.GetPublicKey(TEST_ISSUER, KID_1).Free;
+  Sleep(2200);
+
+  LJWKS := GIdP.Count(TEST_JWKS);
+  LKey := nil;
+  // The RTL reuses freed tasks (at most 50 per class): with its cache empty the task of the refresh
+  // is allocated, and no other allocation of its size runs on this thread here
+  SetLength(LHeld, 64);
+  for I := 0 to High(LHeld) do
+    LHeld[I] := TTask.Create(procedure begin end);
+  TAllocFailure.Arm(TTask.InstanceSize);
+  try
+    LKey := LProvider.GetPublicKey(TEST_ISSUER, KID_1);
+  finally
+    LRefused := TAllocFailure.Disarm;
+    LHeld := nil;
+  end;
+  try
+    Check(Assigned(LKey), 'expired key served when its background refresh cannot start');
+  finally
+    LKey.Free;
+  end;
+  Expect('task of the refresh refused', LRefused, 1);
+  Sleep(300);
+  Expect('no JWKS request without the refresh', GIdP.Count(TEST_JWKS) - LJWKS, 0);
+
+  // After the backoff (1 second) the next request starts the refresh
+  Sleep(1000);
+  LKey := LProvider.GetPublicKey(TEST_ISSUER, KID_1);
+  try
+    Check(Assigned(LKey), 'expired key served again after the backoff');
+  finally
+    LKey.Free;
+  end;
+  Expect('background refresh after the backoff', WaitForCount(TEST_JWKS, LJWKS + 1) - LJWKS, 1);
+  // Its end, before the provider is released
+  Sleep(300);
 end;
 
 procedure TestKeyUse;
@@ -923,7 +1074,7 @@ var
   LProviderObj: TIAM4DJWKSProvider;
   LProvider: IIAM4DJWKSProvider;
   LValidator: IIAM4DJWTValidator;
-  LRetryAfter: Integer;
+  LRetryAfter, LJWKS: Integer;
 begin
   // Identity provider failing: EIAM4DJWKSUnavailableException, not a token error
   GIdP.Reset(JWK_1);
@@ -932,11 +1083,24 @@ begin
   LProvider := LProviderObj;
   LProviderObj.SetMinRefreshIntervalSeconds(20);
   LValidator := NewValidator(TEST_ISSUER, LProvider);
+  // Backoff 1, 2 seconds... (the interval is the upper bound)
   LRetryAfter := UnavailableRetryAfter(LValidator, TOKEN_RS256);
-  Check(LRetryAfter = 20, Format('JWKS endpoint failing: unavailable, retry after the interval (%d)', [LRetryAfter]));
+  Check(LRetryAfter = 1, Format('JWKS endpoint failing: unavailable, retry after 1 second (%d)', [LRetryAfter]));
+  LJWKS := GIdP.Count(TEST_JWKS);
   LRetryAfter := UnavailableRetryAfter(LValidator, TOKEN_RS256);
-  Check((LRetryAfter >= 1) and (LRetryAfter <= 20),
-    Format('within the interval: unavailable, retry after the remaining seconds (%d)', [LRetryAfter]));
+  Check(LRetryAfter = 1, Format('before the next attempt: unavailable, retry after the remaining second (%d)', [LRetryAfter]));
+  Expect('before the next attempt: JWKS requests', GIdP.Count(TEST_JWKS) - LJWKS, 0);
+  Sleep(1100);
+  LRetryAfter := UnavailableRetryAfter(LValidator, TOKEN_RS256);
+  Check(LRetryAfter = 2, Format('second failure: retry after 2 seconds (%d)', [LRetryAfter]));
+  Check(GIdP.Count(TEST_JWKS) > LJWKS, 'second failure: the JWKS endpoint asked again');
+  LRetryAfter := UnavailableRetryAfter(LValidator, TOKEN_RS256);
+  Check((LRetryAfter >= 1) and (LRetryAfter <= 2),
+    Format('before the third attempt: retry after the remaining seconds (%d)', [LRetryAfter]));
+  // Endpoint back: the next attempt after the backoff validates
+  GIdP.SetJWKSStatus(200);
+  Sleep(2100);
+  Check(Accepted(LValidator, TOKEN_RS256), 'endpoint back: accepted after the backoff, not after the interval');
 
   GIdP.Reset(JWK_1);
   GIdP.SetDiscoveryIssuer(dimCustom, IDP_BASE + '/realms/other');
@@ -950,6 +1114,32 @@ begin
   Check(Rejected(LValidator, MakeToken('RS256', 'missing-kid', TEST_ISSUER), 'EIAM4DJWKSKeyNotFoundException: Public key with kid') and
     Rejected(LValidator, MakeToken('RS256', 'missing-kid', TEST_ISSUER), 'EIAM4DJWKSKeyNotFoundException: Public key with kid "missing-kid"'),
     'unknown kid: EIAM4DJWKSKeyNotFoundException, also within the refresh interval or from the negative cache');
+end;
+
+/// <summary>
+/// SetSSLValidationMode of a provider sharing the validator of its caller (AHoldSSLMode False): the
+/// mode of the validator stays the caller's
+/// </summary>
+procedure TestSSLModeOfCallerValidator;
+var
+  LValidator: IIAM4DSSLCertificateValidator;
+  LProvider: IIAM4DJWKSProvider;
+begin
+  LValidator := TIAM4DSSLCertificateValidator.Create;
+  LValidator.SetValidationMode(svmStrict);
+  LProvider := TIAM4DJWKSProvider.Create(TIAM4DHTTPClientConfig.Create(5000, 5000, svmStrict), LValidator, False);
+  (LProvider as TIAM4DJWKSProvider).SetSSLValidationMode(svmAllowSelfSigned);
+  Check(LValidator.GetValidationMode = svmStrict,
+    'provider without the mode of the validator: SetSSLValidationMode leaves the mode of the caller');
+  LProvider := nil;
+
+  // Held by the provider: it sets the mode
+  LValidator := TIAM4DSSLCertificateValidator.Create;
+  LProvider := TIAM4DJWKSProvider.Create(TIAM4DHTTPClientConfig.Create(5000, 5000, svmStrict), LValidator);
+  (LProvider as TIAM4DJWKSProvider).SetSSLValidationMode(svmAllowSelfSigned);
+  Check(LValidator.GetValidationMode = svmAllowSelfSigned,
+    'provider holding the mode of the validator: SetSSLValidationMode sets it');
+  LProvider := nil;
 end;
 
 procedure TestStaticJWKSUri;
@@ -1194,6 +1384,41 @@ begin
     'another issuer: ecJWTIssuerMismatch');
 end;
 
+// at_hash / c_hash / s_hash (OpenID Connect Core 3.1.3.6). Expected values computed without
+// IAMClient4D, for each SHA-2 size:
+//   python -c "import hashlib,base64;d=hashlib.sha384(b'<value>').digest();
+//     print(base64.urlsafe_b64encode(d[:len(d)//2]).decode().rstrip('='))"
+procedure TestTokenHash;
+const
+  ACCESS_TOKEN = 'eyJhbGciOiJSUzI1NiJ9.access-token-for-at_hash';
+  HASH_256 = 'aTk6GbeSNLWVGiLdF9Zb9A';
+  HASH_384 = '8_1vXUs2Kf2bC9cGbmcfaYysKnfRxRb4';
+  HASH_512 = 'pTbMpFqzzW-hW7TaY0SC8GPLj6jKX9SRseCoySvZClg';
+
+  function Refused(const AAlg: string): Boolean;
+  begin
+    Result := False;
+    try
+      ComputeOIDCTokenHash(AAlg, ACCESS_TOKEN);
+    except
+      on ENotSupportedException do
+        Result := True;
+    end;
+  end;
+
+begin
+  Check(ComputeOIDCTokenHash('RS256', ACCESS_TOKEN) = HASH_256, 'RS256: left half of SHA-256');
+  Check(ComputeOIDCTokenHash('ES256', ACCESS_TOKEN) = HASH_256, 'ES256: left half of SHA-256');
+  Check(ComputeOIDCTokenHash('PS256', ACCESS_TOKEN) = HASH_256, 'PS256: left half of SHA-256');
+  Check(ComputeOIDCTokenHash('ES384', ACCESS_TOKEN) = HASH_384, 'ES384: left half of SHA-384, base64url');
+  Check(ComputeOIDCTokenHash('RS384', ACCESS_TOKEN) = HASH_384, 'RS384: left half of SHA-384');
+  Check(ComputeOIDCTokenHash('RS512', ACCESS_TOKEN) = HASH_512, 'RS512: left half of SHA-512, base64url');
+  Check(ComputeOIDCTokenHash('PS512', ACCESS_TOKEN) = HASH_512, 'PS512: left half of SHA-512');
+  Check(ComputeOIDCTokenHash('RS256', '') = '47DEQpj8HBSa-_TImW-5JA', 'empty value: hash of no octets');
+  Check(Refused('none') and Refused('EdDSA') and Refused('RS255') and Refused('rs256') and Refused('XS256') and
+    Refused('RS2560') and Refused(''), 'other alg: ENotSupportedException');
+end;
+
 procedure TestAudience;
 const
   OTHER = '"other-api"';
@@ -1351,6 +1576,350 @@ begin
   Expect('rounds where a parallel replay was not exactly one acceptance', LMultiple, 0);
 end;
 
+procedure TestKeyCacheLimit;
+const
+  ISSUERS = 4;
+var
+  LProviderObj: TIAM4DJWKSProvider;
+  LProvider: IIAM4DJWKSProvider;
+  LIssuers: TArray<string>;
+  LValidators: TArray<IIAM4DJWTValidator>;
+  LAllAccepted: Boolean;
+  LRequests, I: Integer;
+begin
+  // One provider for several issuers, each with one key: with its kid a key answers four lookups
+  GIdP.Reset(JWK_1);
+  LProviderObj := TIAM4DJWKSProvider.Create(HTTPConfig);
+  LProvider := LProviderObj;
+  LProviderObj.SetMaxCachedKeys(ISSUERS);
+  SetLength(LIssuers, ISSUERS + 1);
+  SetLength(LValidators, ISSUERS + 1);
+  for I := 0 to ISSUERS do
+  begin
+    LIssuers[I] := Format('%s/realms/shared%d', [IDP_BASE, I]);
+    LValidators[I] := NewValidator(LIssuers[I], LProvider, TKeyIdentityVerifier.Create);
+  end;
+
+  LAllAccepted := True;
+  for I := 0 to ISSUERS - 1 do
+    LAllAccepted := Accepted(LValidators[I], MakeToken('RS256', KID_1, LIssuers[I])) and LAllAccepted;
+  Check(LAllAccepted, 'a token of each issuer accepted');
+  Expect('cached keys: one per issuer, whatever its lookups', LProviderObj.CachedKeyCount, ISSUERS);
+
+  LRequests := GIdP.Total;
+  LAllAccepted := True;
+  for I := 0 to ISSUERS - 1 do
+    LAllAccepted := Accepted(LValidators[I], MakeToken('RS256', KID_1, LIssuers[I])) and
+      Accepted(LValidators[I], MakeTokenWithoutKid(LIssuers[I])) and LAllAccepted;
+  Check(LAllAccepted, 'as many keys as the limit: no issuer evicts another one (with and without kid)');
+  Expect('requests of the second pass', GIdP.Total - LRequests, 0);
+
+  // One key over the limit: the least recently used leaves, with all its lookups. The use of a
+  // key is recorded to the second: every key but the second one is used after more than that
+  Sleep(1100);
+  LAllAccepted := Accepted(LValidators[0], MakeToken('RS256', KID_1, LIssuers[0]));
+  for I := 2 to ISSUERS - 1 do
+    LAllAccepted := Accepted(LValidators[I], MakeToken('RS256', KID_1, LIssuers[I])) and LAllAccepted;
+  Check(LAllAccepted, 'every key but the one of the second issuer used again');
+  Check(Accepted(LValidators[ISSUERS], MakeToken('RS256', KID_1, LIssuers[ISSUERS])), 'one more issuer accepted');
+  Expect('cached keys at the limit', LProviderObj.CachedKeyCount, ISSUERS);
+  LRequests := GIdP.Total;
+  LAllAccepted := Accepted(LValidators[0], MakeToken('RS256', KID_1, LIssuers[0]));
+  for I := 2 to ISSUERS do
+    LAllAccepted := Accepted(LValidators[I], MakeToken('RS256', KID_1, LIssuers[I])) and LAllAccepted;
+  Check(LAllAccepted, 'the keys used more recently are still cached');
+  Check(Rejected(LValidators[1], MakeToken('RS256', KID_1, LIssuers[1])) and
+    Rejected(LValidators[1], MakeTokenWithoutKid(LIssuers[1])),
+    'the least recently used key was dropped, also for tokens without kid');
+  Expect('requests after the eviction (refresh interval of the evicted issuer)', GIdP.Total - LRequests, 0);
+
+  // A lower limit drops keys at once
+  LProviderObj.SetMaxCachedKeys(2);
+  Expect('cached keys after lowering the limit', LProviderObj.CachedKeyCount, 2);
+  LProvider.ClearCache;
+  Expect('cached keys after ClearCache', LProviderObj.CachedKeyCount, 0);
+end;
+
+// Kid of the key returned for a lookup; '' when refused
+function KeyIdOf(const AProvider: TIAM4DJWKSProvider; const AIssuer, AKeyId, AAlg: string): string;
+var
+  LKey: TJSONObject;
+begin
+  try
+    if AAlg = '' then
+      LKey := AProvider.GetPublicKey(AIssuer, AKeyId)
+    else
+      LKey := AProvider.GetPublicKeyForAlg(AIssuer, AKeyId, AAlg);
+  except
+    on E: Exception do
+    begin
+      Writeln('    refused: ', E.ClassName, ': ', E.Message);
+      Exit('');
+    end;
+  end;
+  try
+    Result := LKey.GetValue<string>('kid', '');
+  finally
+    LKey.Free;
+  end;
+end;
+
+procedure TestKeylessLookupAfterEviction;
+var
+  LProviderObj: TIAM4DJWKSProvider;
+  LProvider: IIAM4DJWKSProvider;
+  LIssuerA, LIssuerB: string;
+  LRequests: Integer;
+begin
+  // Issuer A publishes two keys: the first one answers the lookups without kid
+  GIdP.Reset(JWK_1 + ',' + JWK_2);
+  LProviderObj := TIAM4DJWKSProvider.Create(HTTPConfig);
+  LProvider := LProviderObj;
+  LProviderObj.SetMaxCachedKeys(2);
+  LIssuerA := IDP_BASE + '/realms/keyless-a';
+  LIssuerB := IDP_BASE + '/realms/keyless-b';
+
+  Check(KeyIdOf(LProviderObj, LIssuerA, '', '') = KID_1, 'without kid: the first key of the JWKS');
+  Check(KeyIdOf(LProviderObj, LIssuerA, '', 'RS256') = KID_1, 'without kid, RS256: the first RSA key');
+  // Key 1 least recently used: key 2 used more than a second later (LRU to the second)
+  Sleep(1100);
+  Check(KeyIdOf(LProviderObj, LIssuerA, KID_2, '') = KID_2, 'key 2 used');
+
+  // Issuer B with key 1 only: at the limit, key 1 of A is evicted
+  GIdP.SetKeys(JWK_1);
+  LRequests := GIdP.Total;
+  Check(KeyIdOf(LProviderObj, LIssuerB, KID_1, '') = KID_1, 'issuer B accepted');
+  Expect('cached keys at the limit', LProviderObj.CachedKeyCount, 2);
+  Check(KeyIdOf(LProviderObj, LIssuerA, KID_2, '') = KID_2, 'key 2 of A still cached');
+  Check(KeyIdOf(LProviderObj, LIssuerA, '', '') = KID_2, 'without kid: moved to key 2 of A, still cached');
+  Check(KeyIdOf(LProviderObj, LIssuerA, '', 'RS256') = KID_2, 'without kid, RS256: moved to key 2 of A');
+  Check(KeyIdOf(LProviderObj, LIssuerA, KID_1, '') = '', 'key 1 of A refused (evicted, refresh interval)');
+  Expect('requests besides the discovery and JWKS of B', GIdP.Total - LRequests - 2, 0);
+
+  // Key 2 of A evicted too: no key of A left, the lookups without kid leave with it
+  Sleep(1100);
+  Check(KeyIdOf(LProviderObj, LIssuerB, KID_1, '') = KID_1, 'issuer B used again');
+  LProviderObj.SetMaxCachedKeys(1);
+  Expect('cached keys', LProviderObj.CachedKeyCount, 1);
+  Check(KeyIdOf(LProviderObj, LIssuerA, '', '') = '', 'without kid: refused once no key of A is cached');
+  Check(KeyIdOf(LProviderObj, LIssuerB, '', '') = KID_1, 'issuer B without kid: its own key');
+  LProvider.ClearCache;
+  Expect('cached keys after ClearCache', LProviderObj.CachedKeyCount, 0);
+
+  // Limit 1, issuer C with two keys: storing key 2 evicts key 1 of the same refresh, key 2 takes
+  // the lookups without kid
+  GIdP.SetKeys(JWK_1 + ',' + JWK_2);
+  Check(KeyIdOf(LProviderObj, IDP_BASE + '/realms/keyless-c', '', '') = KID_1,
+    'issuer C without kid: the first key of the JWKS (from the response)');
+  Expect('cached keys of C', LProviderObj.CachedKeyCount, 1);
+  LRequests := GIdP.Total;
+  Check(KeyIdOf(LProviderObj, IDP_BASE + '/realms/keyless-c', '', '') = KID_2,
+    'issuer C without kid: key 2, the one cached');
+  Expect('requests of the cached lookup', GIdP.Total - LRequests, 0);
+end;
+
+procedure TestUnusableKeys;
+const
+  // P-256 key of RFC 7515 A.3
+  EC_X = 'f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU';
+  EC_Y = 'x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0';
+  EC_GOOD = '{"kty":"EC","crv":"P-256","kid":"good-ec","use":"sig","x":"' + EC_X + '","y":"' + EC_Y + '"}';
+var
+  LBadKeys, LNames: TArray<string>;
+  LProviderObj: TIAM4DJWKSProvider;
+  LProvider: IIAM4DJWKSProvider;
+  LValidator: IIAM4DJWTValidator;
+  I: Integer;
+begin
+  // A key the verifiers refuse is not cached: listed first, it does not take the lookups of the
+  // valid key after it, with the same kid or without kid
+  LBadKeys := [
+    JWK_1.Replace('"n":"', '"m":"'),
+    JWK_1.Replace(',"e":"AQAB"', ''),
+    JWK_1.Replace('"e":"AQAB"', '"e":"AQ"'),
+    JWK_1.Replace('","e":', '==","e":'),
+    JWK_1.Replace('"e":"AQAB"', '"e":65537')];
+  LNames := ['without n', 'without e', 'with e = 1', 'with n padded', 'with e a number'];
+  for I := 0 to High(LBadKeys) do
+  begin
+    GIdP.Reset(LBadKeys[I] + ',' + JWK_1);
+    LValidator := NewValidator(TEST_ISSUER, TIAM4DJWKSProvider.Create(HTTPConfig));
+    Check(Accepted(LValidator, TOKEN_RS256), 'RSA key ' + LNames[I] + ' and the kid of the token: skipped');
+
+    GIdP.Reset(LBadKeys[I].Replace('"kid":"test-key-1"', '"kid":"bad"') + ',' + JWK_1);
+    LProviderObj := TIAM4DJWKSProvider.Create(HTTPConfig);
+    LProvider := LProviderObj;
+    Check(KeyIdOf(LProviderObj, TEST_ISSUER, '', 'RS256') = KID_1,
+      'RSA key ' + LNames[I] + ' listed first: skipped without kid');
+  end;
+
+  GIdP.Reset(LBadKeys[0]);
+  LValidator := NewValidator(TEST_ISSUER, TIAM4DJWKSProvider.Create(HTTPConfig));
+  Check(Rejected(LValidator, TOKEN_RS256, 'not found'), 'only an RSA key without n: token rejected, key not found');
+
+  LBadKeys := [
+    '{"kty":"EC","crv":"P-256","kid":"bad","use":"sig","y":"' + EC_Y + '"}',
+    '{"kty":"EC","crv":"P-256","kid":"bad","use":"sig","x":"' + EC_X + '"}',
+    '{"kty":"EC","crv":"P-256","kid":"bad","use":"sig","x":"' + EC_X + '=","y":"' + EC_Y + '"}',
+    '{"kty":"EC","crv":"P-256","kid":"bad","use":"sig","x":"AAAA","y":"' + EC_Y + '"}',
+    '{"kty":"EC","kid":"bad","use":"sig","x":"' + EC_X + '","y":"' + EC_Y + '"}',
+    '{"kty":"EC","crv":"P-255","kid":"bad","use":"sig","x":"' + EC_X + '","y":"' + EC_Y + '"}',
+    '{"kty":"EC","crv":256,"kid":"bad","use":"sig","x":"' + EC_X + '","y":"' + EC_Y + '"}'];
+  LNames := ['without x', 'without y', 'with x padded', 'with x of 3 bytes', 'without crv',
+    'with crv P-255', 'with crv a number'];
+  for I := 0 to High(LBadKeys) do
+  begin
+    GIdP.Reset(LBadKeys[I] + ',' + EC_GOOD);
+    LProviderObj := TIAM4DJWKSProvider.Create(HTTPConfig);
+    LProvider := LProviderObj;
+    Check(KeyIdOf(LProviderObj, TEST_ISSUER, '', '') = 'good-ec',
+      'EC key ' + LNames[I] + ' listed first: skipped without kid');
+    Check(KeyIdOf(LProviderObj, TEST_ISSUER, '', 'ES256') = 'good-ec',
+      'EC key ' + LNames[I] + ' listed first: skipped without kid, ES256');
+  end;
+end;
+
+procedure TestJWKSResponseSize;
+var
+  LProviderObj: TIAM4DJWKSProvider;
+  LProvider: IIAM4DJWKSProvider;
+  LValidator: IIAM4DJWTValidator;
+  LError: string;
+begin
+  GIdP.Reset(JWK_1);
+  LProviderObj := TIAM4DJWKSProvider.Create(HTTPConfig);
+  LProvider := LProviderObj;
+  LProviderObj.SetMinRefreshIntervalSeconds(0);
+  LValidator := NewValidator(TEST_ISSUER, LProvider);
+
+  // 2 MiB of JWKS: refused as a failure of the identity provider, nothing parsed
+  GIdP.SetJWKSPadding(2 * 1024 * 1024);
+  Check(not Validate(LValidator, TOKEN_RS256, LError) and LError.Contains('EIAM4DJWKSUnavailableException') and
+    LError.Contains('larger than'), 'JWKS over the size limit refused (' + LError.Substring(0, 120) + ')');
+  Check(UnavailableRetryAfter(LValidator, TOKEN_RS256) >= 0, 'oversized JWKS: unavailable, not a token error');
+  Expect('cached keys after an oversized JWKS', LProviderObj.CachedKeyCount, 0);
+
+  // Large but within the limit
+  GIdP.SetJWKSPadding(256 * 1024);
+  Check(Accepted(LValidator, TOKEN_RS256), 'JWKS of 256 KiB accepted');
+end;
+
+procedure TestPolicyChangeDuringValidation;
+var
+  LVerifierObj: TBlockingVerifier;
+  LVerifier: IIAM4DJWTSignatureVerifier;
+  LValidatorObj: TIAM4DJWTValidator;
+  LValidator: IIAM4DJWTValidator;
+  LToken: string;
+  LThread: TThread;
+  LAccepted: Boolean;
+  LCalls: Integer;
+
+  // Starts a validation of LToken that stops inside the signature check
+  function StartBlockedValidation: Boolean;
+  begin
+    LVerifierObj.Entered.ResetEvent;
+    LVerifierObj.Release.ResetEvent;
+    LAccepted := False;
+    LThread := TThread.CreateAnonymousThread(
+      procedure
+      var
+        LError: string;
+      begin
+        LAccepted := Validate(LValidator, LToken, LError);
+      end);
+    LThread.FreeOnTerminate := False;
+    LThread.Start;
+    Result := LVerifierObj.Entered.WaitFor(10000) = wrSignaled;
+  end;
+
+  procedure EndBlockedValidation;
+  begin
+    LVerifierObj.Release.SetEvent;
+    LThread.WaitFor;
+    FreeAndNil(LThread);
+  end;
+
+begin
+  GIdP.Reset(JWK_1);
+  LVerifierObj := TBlockingVerifier.Create;
+  LVerifier := LVerifierObj;
+  // Token cache enabled (default)
+  LValidatorObj := TIAM4DJWTValidator.Create(TEST_ISSUER, TEST_AUDIENCE, LVerifier,
+    TIAM4DJWKSProvider.Create(HTTPConfig), HTTPConfig);
+  LValidator := LValidatorObj;
+  LToken := MakeToken('RS256', KID_1, TEST_ISSUER);
+
+  // A setter called while a validation runs
+  Check(StartBlockedValidation, 'validation stopped inside the signature check');
+  LValidatorObj.SetAllowedAlgs(['PS256']);
+  EndBlockedValidation;
+  Check(LAccepted, 'the validation in progress ends under the policy it started with');
+  Check(Rejected(LValidator, LToken, 'not allowed by policy'),
+    'its token did not enter the cache: the next validation follows the new policy');
+
+  // ClearTokenCache called while a validation runs
+  LValidatorObj.SetAllowedAlgs(['RS256']);
+  Check(StartBlockedValidation, 'second validation stopped inside the signature check');
+  LValidatorObj.ClearTokenCache;
+  EndBlockedValidation;
+  LCalls := LVerifierObj.Calls;
+  Check(LAccepted and Accepted(LValidator, LToken), 'accepted, and accepted again');
+  Expect('signature checked again after ClearTokenCache (token not cached by the validation in progress)',
+    LVerifierObj.Calls - LCalls, 1);
+  LCalls := LVerifierObj.Calls;
+  Check(Accepted(LValidator, LToken), 'accepted from the cache');
+  Expect('signature checks of a cache hit', LVerifierObj.Calls - LCalls, 0);
+
+  // Getters read the policy the setters wrote
+  LValidator.ClockSkewSeconds := 42;
+  LValidatorObj.SetExpectedAzp('some-client');
+  Check((LValidator.ClockSkewSeconds = 42) and (LValidator.ExpectedAzp = 'some-client'),
+    'clock skew and expected azp read back');
+end;
+
+// JSON parsed before the signature check: the RTL nesting limit (System.JSON MaximumNestingLevel,
+// 512 levels) keeps a deeply nested header or payload from exhausting the stack
+function NestedArrays(ADepth: Integer): string;
+begin
+  Result := StringOfChar('[', ADepth) + StringOfChar(']', ADepth);
+end;
+
+function MakeNestedToken(AHeaderDepth, APayloadDepth: Integer): string;
+var
+  LHeader, LPayload: string;
+begin
+  LHeader := Format('{"alg":"RS256","typ":"JWT","kid":"%s"', [KID_1]);
+  if AHeaderDepth > 0 then
+    LHeader := LHeader + ',"x":' + NestedArrays(AHeaderDepth);
+  LPayload := Format('{"iss":"%s","aud":"%s","sub":"x","exp":4070908800', [TEST_ISSUER, TEST_AUDIENCE]);
+  if APayloadDepth > 0 then
+    LPayload := LPayload + ',"x":' + NestedArrays(APayloadDepth);
+  Result := B64(LHeader + '}') + '.' + B64(LPayload + '}') + '.' + B64('not a signature');
+end;
+
+procedure TestDeepNesting;
+const
+  PARSE_ERROR = 'EIAM4DSecurityValidationException: General error during JWT validation: Failed to parse JSON';
+var
+  LValidator: IIAM4DJWTValidator;
+  LError: string;
+begin
+  GIdP.Reset(JWK_1);
+  LValidator := NewValidator(TEST_ISSUER, TIAM4DJWKSProvider.Create(HTTPConfig));
+
+  // Object plus 500 arrays: within the limit, parsed and walked, refused only for the signature
+  Check((not Validate(LValidator, MakeNestedToken(0, 500), LError)) and LError.Contains('signature'),
+    'payload nested 501 levels: refused only for the signature (' + LError + ')');
+  Check(Rejected(LValidator, MakeNestedToken(600, 0), PARSE_ERROR + ' for JWT header'),
+    'header nested 601 levels refused as invalid JSON');
+  Check(Rejected(LValidator, MakeNestedToken(0, 600), PARSE_ERROR + ' for JWT payload'),
+    'payload nested 601 levels refused as invalid JSON');
+  Check(Rejected(LValidator, MakeNestedToken(0, 100000), PARSE_ERROR + ' for JWT payload'),
+    'payload nested 100001 levels refused as invalid JSON (no stack overflow)');
+  Check(Accepted(LValidator, TOKEN_RS256), 'valid token still accepted');
+end;
+
 procedure RunTest(const AName: string; const ATest: TProc);
 begin
   Writeln(AName);
@@ -1387,20 +1956,29 @@ begin
     RunTest('Negative cache bounded', TestNegativeCacheBound);
     RunTest('Expired keys served while the identity provider fails', TestStaleKeys);
     RunTest('Expired key served while its JWKS is refreshed in the background', TestStaleWhileRevalidate);
+    RunTest('Expired key served when its background refresh cannot start', TestStaleKeyWhenRefreshNotStarted);
     RunTest('Only signing keys verify ("use", "key_ops")', TestKeyUse);
     RunTest('Key alg equal to the token alg', TestKeyAlg);
     RunTest('Keys of different types under one kid', TestDuplicateKid);
+    RunTest('Keys the verifiers cannot use are skipped', TestUnusableKeys);
     RunTest('Discovery document of the requested issuer only', TestDiscoveryIssuer);
     RunTest('Identity provider failures are not token errors', TestUnavailable);
     RunTest('JWKS URI configured without discovery', TestStaticJWKSUri);
+    RunTest('SSL mode of a validator held by the caller', TestSSLModeOfCallerValidator);
     RunTest('A slow issuer does not block another one', TestSlowIssuerIsolation);
     RunTest('Validated token cache', TestTokenCache);
     RunTest('exp, nbf and iat with clock skew', TestTimeClaims);
     RunTest('aud and azp', TestAudience);
     RunTest('Error codes of exp, nbf, aud and iss', TestErrorCodes);
+    RunTest('at_hash of an access token per alg', TestTokenHash);
     RunTest('Token cache follows the policy and the iat max age', TestTokenCachePolicy);
     RunTest('jti replay, also from parallel requests', TestJtiReplay);
     RunTest('Explicit typing, crit, canonical base64url', TestTokenFormat);
+    RunTest('Key cache limit counts keys, not lookups', TestKeyCacheLimit);
+    RunTest('Lookups without kid after an eviction', TestKeylessLookupAfterEviction);
+    RunTest('Size limit of the JWKS response', TestJWKSResponseSize);
+    RunTest('Deeply nested header or payload', TestDeepNesting);
+    RunTest('Policy changed while a validation runs', TestPolicyChangeDuringValidation);
   finally
     GIdP.Free;
   end;

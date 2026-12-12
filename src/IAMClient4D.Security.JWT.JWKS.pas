@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Security.JWT.JWKS.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -29,12 +29,10 @@ uses
   System.SysUtils,
   System.Classes,
   System.JSON,
-  System.DateUtils,
   System.Generics.Collections,
   System.SyncObjs,
   System.Net.HttpClient,
   System.Net.URLClient,
-  System.Hash,
   IAMClient4D.Security.Core,
   IAMClient4D.Common.Security,
   IAMClient4D.Common.JSONUtils,
@@ -53,7 +51,10 @@ type
     constructor CreateCopy(ASource: EIAM4DException); override;
   public
     constructor Create(const AMessage: string; ARetryAfterSeconds: Integer = 0);
-    /// <summary>Seconds before the provider contacts the identity provider again (0 = unknown).</summary>
+    /// <summary>
+    /// Seconds before the provider contacts the identity provider again (0: at the next request,
+    /// or unknown).
+    /// </summary>
     property RetryAfterSeconds: Integer read FRetryAfterSeconds;
   end;
 
@@ -65,13 +66,28 @@ type
   /// Pattern: Singleton with GetInstance/ReleaseInstance (also supports direct instantiation).
   /// Discovery: Auto-discovers JWKS URI from issuer/.well-known/openid-configuration; the document must
   /// carry the requested issuer (OIDC Discovery 1.0 4.3, trailing "/" ignored). SetJWKSUri skips discovery.
-  /// Keys: only RSA/EC keys usable for signatures ("use" absent or "sig", "key_ops" absent or with "verify").
+  /// Keys: only RSA/EC keys usable for signatures ("use" absent or "sig", "key_ops" absent or with "verify")
+  /// that a verifier can use (TIAM4DJWKReader.IsUsablePublicKey): an incomplete or weak key is skipped.
   /// Errors: failures to reach the identity provider raise EIAM4DJWKSUnavailableException.
   /// HTTP: one THTTPClient shared by all issuers. It does not serialize requests (a slow issuer does not
   /// delay the others) and refreshes are rare (one per issuer at a time, at most one per interval).
   /// Each discovery or JWKS request ends within the ResponseTimeout of the HTTP configuration; a timeout
-  /// is not retried (TIAM4DHTTPClientFactory.GetWithRetry).
-  /// Cache: Thread-safe caching with configurable TTL (default 3600 seconds).
+  /// is not retried (TIAM4DHTTPClientFactory.GetWithRetry). A 429 or 5xx with a Retry-After of one
+  /// second or more is not waited for: the refresh fails at once instead of holding the requests
+  /// that wait for it.
+  /// Failed refresh: the next one comes after 1, 2, 4... seconds (consecutive failures of the issuer),
+  /// or after the Retry-After of the server when longer; the refresh interval caps both (a longer
+  /// Retry-After is cut to it); after a timeout, the interval (each refresh holds the requests waiting
+  /// for it up to the timeout). Meanwhile the cached keys, even expired, are served; without one
+  /// EIAM4DJWKSUnavailableException tells the seconds left (RetryAfterSeconds). A success resets the
+  /// sequence.
+  /// Cache: Thread-safe caching with configurable TTL (default 3600 seconds), at most MaxCachedKeys
+  /// keys of all the issuers together (default 100, least recently used dropped first).
+  /// Clock: TTL, refresh interval, LRU and negative cache are measured on a monotonic clock
+  /// (TIAM4DPlatformUtils.MonotonicMilliseconds): a change of the system time does not shorten or
+  /// lengthen them.
+  /// Responses: a discovery or JWKS response over 1 MiB, whatever its status, is refused, its download
+  /// stopped (an error response to the end on macOS, iOS and Android, the bytes dropped) and not retried.
   /// Negative cache: Prevents repeated fetches for non-existent kids (default 60 seconds, at most 1000 entries).
   /// Key rotation: an unknown kid refreshes the JWKS of its issuer, at most once per refresh interval (default 30 seconds).
   /// Single flight: one refresh per issuer at a time; the other callers wait for it or use the keys already cached.
@@ -91,15 +107,19 @@ type
   private
     type
       /// <summary>
-      /// Cached single JWK key with LRU tracking.
+      /// Cached JWK with LRU tracking: one object per key of a JWKS, whatever the lookups
+      /// that reach it (kid, kid and key family, and the same two without kid).
       /// </summary>
-      TCachedKey = record
-        Key: TJSONObject; 
-        Issuer: string; 
-        Kid: string; 
-        JWKSUri: string;
-        FetchedAt: TDateTime; 
-        LastUsedAt: TDateTime; 
+      TCachedKey = class
+      public
+        Key: TJSONObject;
+        Issuer: string;
+        // Entries of FKeyCache that point to this key
+        Lookups: TArray<string>;
+        // Monotonic milliseconds (NowMs)
+        FetchedAt: Int64;
+        LastUsedAt: Int64;
+        destructor Destroy; override;
       end;
 
       /// <summary>
@@ -107,10 +127,17 @@ type
       /// </summary>
       TIssuerState = record
         JWKSUri: string;
-        DiscoveredAt: TDateTime;
-        LastRefreshAt: TDateTime;
+        // Monotonic milliseconds (NowMs), meaningful when Discovered / Refreshed
+        DiscoveredAt: Int64;
+        LastRefreshAt: Int64;
+        Discovered: Boolean;
+        Refreshed: Boolean;
         LastError: string;
         RefreshInProgress: Boolean;
+        // Consecutive failed refreshes (0 after a success); with Failures > 0 the next refresh
+        // starts at RetryAt (NowMs) or later
+        Failures: Integer;
+        RetryAt: Int64;
       end;
     const
       DEFAULT_MAX_CACHED_KEYS = 100; 
@@ -118,20 +145,47 @@ type
       DEFAULT_MAX_NEGATIVE_KID_ENTRIES = 1000;
       MAX_ISSUER_STATES = 100;
       MAX_STALE_KEY_SECONDS = 86400;
+      // A discovery document or a JWKS is a few KB: longest response body, any status
+      // (TIAM4DHTTPClientFactory.GetWithRetry, EIAM4DResponseTooLargeException not retried)
+      MAX_RESPONSE_BYTES = IAM4D_METADATA_MAX_RESPONSE_BYTES;
+      // A refresh is waited for by the requests of its issuer: a Retry-After is never waited for,
+      // the refresh fails at once (EIAM4DJWKSUnavailableException) and delays the next one (FailRefresh)
+      MAX_RETRY_AFTER_SECONDS = 0;
+      // Backoff 2^(Failures - 1) seconds: Failures stops here (2^30, above any refresh interval)
+      MAX_BACKOFF_FAILURES = 31;
+      // Retry-After given to a timeout: an identity provider that does not answer holds the requests
+      // waiting for each refresh up to the timeout, so it is not asked again before the refresh interval
+      TIMEOUT_RETRY_AFTER_SECONDS = MaxInt;
   private
     class var FInstance: IIAM4DJWKSProvider;
     class var FInstanceLock: TCriticalSection;
 
   private
+    // The cached keys (owned), in the order they were stored: FMaxCachedKeys limits these
+    FKeys: TObjectList<TCachedKey>;
+    // Lookup (issuer and kid, see MakeKeyLookup) to a key of FKeys: up to four per key
     FKeyCache: TDictionary<string, TCachedKey>;
     FMaxCachedKeys: Integer;
     FManualKeys: TDictionary<string, TJSONObject>;
     FCacheLock: TLightweightMREW;
     FCacheTTL: Integer;
     FSSLValidator: IIAM4DSSLCertificateValidator;
-    FHTTPClient: THTTPClient;
+    // Certificate callbacks of the refresh clients, in the mode each client was created for
+    FSSLHelper: TIAM4DHTTPClientSSLHelper;
+    // Claim on the mode of FSSLValidator (TIAM4DSSLCertificateValidator.ClaimValidationModeOf); nil: not held
+    FSSLModeClaim: IInterface;
+    // AHoldSSLMode of the constructor: False, the mode of the validator is the caller's
+    FHoldSSLMode: Boolean;
+    // The SSL mode of the refreshes: the one of the configuration, changed only by
+    // SetSSLValidationMode (under FSSLModeLock). Not the current mode of FSSLValidator: an owner
+    // sharing it (the Keycloak client) changes it for a new configuration, served by another provider
+    FSSLMode: TIAM4DSSLValidationMode;
+    // SetSSLValidationMode: one change at a time. Not FCacheLock: a validator of the caller
+    // may call back into the provider (ClearCache) from SetValidationMode
+    FSSLModeLock: TCriticalSection;
     FHTTPConfig: TIAM4DHTTPClientConfig;
-    FNegativeKidCache: TDictionary<string, TDateTime>;
+    // Lookup to the NowMs it was not found
+    FNegativeKidCache: TDictionary<string, Int64>;
     FNegativeTtlSec: Integer;
     FMaxNegativeKidEntries: Integer;
     // Guarded by TMonitor on FRefreshSync (lock order: FRefreshSync, then FCacheLock)
@@ -140,13 +194,23 @@ type
     FRefreshSync: TObject;
     FMinRefreshIntervalSec: Integer;
 
-    procedure DoInit(const AHTTPConfig: TIAM4DHTTPClientConfig; const ASSLValidator: IIAM4DSSLCertificateValidator);
+    procedure DoInit(const AHTTPConfig: TIAM4DHTTPClientConfig; const ASSLValidator: IIAM4DSSLCertificateValidator;
+      AHoldSSLMode: Boolean = True);
+    /// <summary>
+    /// HTTP client of one refresh (discovery and keys; the caller frees it). Its certificate
+    /// callback follows the current mode and pins of FSSLValidator, which the caller may change
+    /// after the provider was created (pins added to a shared validator): decided per refresh, never
+    /// changed while a request runs. The callback of the factory, whose validator knows no pins, is
+    /// always replaced
+    /// </summary>
+    function NewFetchClient: THTTPClient;
     function MakeNegKey(const AIssuer, AKeyId: string): string;
     function IsKidNegCached(const AIssuer, AKeyId: string): Boolean;
     procedure PutKidNegCache(const AIssuer, AKeyId: string);
-    procedure PruneNegativeKidCache(const ANow: TDateTime; AMaxEntries: Integer);
-    function DiscoverJWKSUri(const AIssuer: string): string;
-    function FetchJWKS(const AJWKSUri: string): TJSONObject;
+    procedure PruneNegativeKidCache(ANow: Int64; AMaxEntries: Integer);
+    // A response over MAX_RESPONSE_BYTES, whatever its status, raises EIAM4DJWKSUnavailableException
+    function DiscoverJWKSUri(const AClient: THTTPClient; const AIssuer: string): string;
+    function FetchJWKS(const AClient: THTTPClient; const AJWKSUri: string): TJSONObject;
     /// <summary>First signing key with AKeyId ('' = any) and, when AFamily is set, of that family</summary>
     function FindKeyInJWKS(const AJWKS: TJSONObject; const AKeyId: string; const AFamily: string = ''): TJSONObject;
     function IsSigningKey(const AKey: TJSONObject): Boolean;
@@ -166,23 +230,53 @@ type
     /// verification keys are not downloaded in clear text.
     /// </summary>
     class procedure CheckJWKSUriScheme(const AIssuer, AJWKSUri: string); static;
-    function GetUtcNow: TDateTime;
+    /// <summary>
+    /// Monotonic milliseconds of the internal intervals (TTL, refresh interval, LRU, negative cache):
+    /// a change of the system time does not move them. Token times stay on UTC (the validator)
+    /// </summary>
+    class function NowMs: Int64; static;
 
-    procedure ValidateServerCertificate(const Sender: TObject;
-      const ARequest: TURLRequest; const Certificate: TCertificate;
-      var Accepted: Boolean);
 
     function MakeKeyLookup(const AIssuer, AKid: string): string;
     function TryGetFromManualKeys(const AIssuer, AKeyId: string; out AKey: TJSONObject): Boolean;
     function TryGetKeyFromCache(const AIssuer, AKeyId: string; AAllowStale: Boolean; out AKey: TJSONObject): Boolean;
-    procedure PutKeyInCache(const AIssuer, AKid, AJWKSUri: string; AKey: TJSONObject);
-    procedure StoreIssuerKeys(const AIssuer, AJWKSUri: string; const AJWKS: TJSONObject);
+    /// <summary>
+    /// Stores a copy of AKey under the lookups of ALookups not taken once the limit is made room
+    /// for (write lock held)
+    /// </summary>
+    procedure PutKeyInCache(const AIssuer: string; const ALookups: TArray<string>; AKey: TJSONObject);
+    /// <summary>Drops a key with all its lookups (write lock held)</summary>
+    procedure RemoveCachedKey(AKey: TCachedKey);
+    procedure StoreIssuerKeys(const AIssuer: string; const AJWKS: TJSONObject);
+    /// <summary>
+    /// Drops the least recently used key. Its lookups without kid move to the first key of the same
+    /// issuer (and family) still cached, as a refresh would assign them (write lock held)
+    /// </summary>
     procedure EvictLRUKey;
-    function IsKeyUsable(const AEntry: TCachedKey; AAllowStale: Boolean): Boolean;
+    function IsKeyUsable(AEntry: TCachedKey; AAllowStale: Boolean): Boolean;
 
     function BeginRefresh(const AIssuer, AKeyId: string; out AKey: TJSONObject; out AJWKSUri: string): Boolean;
-    procedure EndRefresh(const AIssuer, AJWKSUri: string; ADiscovered: Boolean; const AError: string);
-    /// <summary>RefreshKeys and EndRefresh on a thread; False when the provider has no interface reference</summary>
+    /// <summary>Ends a refresh that stored the keys of AIssuer</summary>
+    procedure EndRefresh(const AIssuer, AJWKSUri: string; ADiscovered: Boolean);
+    /// <summary>
+    /// Ends a failed refresh: the next one not before the returned seconds, 2^(failures - 1) and
+    /// AServerRetryAfter at least, the refresh interval at most
+    /// </summary>
+    function FailRefresh(const AIssuer, AError: string; AServerRetryAfter: Integer): Integer;
+    /// <summary>
+    /// Retry-After of the server carried by an exception of DiscoverJWKSUri or FetchJWKS (0: none),
+    /// before FailRefresh sets the seconds to the next attempt
+    /// </summary>
+    class function ServerRetryAfterOf(AError: Exception): Integer; static;
+    /// <summary>Decimal seconds of the Retry-After of AResponse, 0 when absent or another form</summary>
+    class function RetryAfterOf(const AResponse: IHTTPResponse): Integer; static;
+    /// <summary>TIMEOUT_RETRY_AFTER_SECONDS for a timeout, 0 for any other error</summary>
+    class function TimeoutRetryAfterOf(AError: Exception): Integer; static;
+    /// <summary>
+    /// RefreshKeys and EndRefresh (FailRefresh) on a thread. False when the provider has no interface reference:
+    /// the caller refreshes. True: the caller serves the stale key; a thread that cannot start
+    /// ends the refresh with its error, without raising.
+    /// </summary>
     function StartBackgroundRefresh(const AIssuer, AKeyId, AFamily, AJWKSUri: string): Boolean;
     function RefreshKeys(const AIssuer, AKeyId, AFamily: string; var AJWKSUri: string;
       out ADiscovered: Boolean): TJSONObject;
@@ -204,10 +298,16 @@ type
 
     /// <summary>
     /// Creates JWKS provider checking certificates with ASSLValidator (its pinned keys included),
-    /// shared with the owner: SetSSLValidationMode changes its mode
+    /// shared with the owner. Its mode is set to the one of AHTTPConfig and held while the provider
+    /// lives (TIAM4DSSLCertificateValidator.ClaimValidationMode). AHoldSSLMode False: the caller
+    /// already holds the mode of ASSLValidator, the one of AHTTPConfig; the provider neither sets
+    /// nor holds it
     /// </summary>
+    /// <exception cref="EIAM4DInvalidConfigurationException">ASSLValidator held by another component
+    /// in another SSLValidationMode; with AHoldSSLMode False, ASSLValidator in a mode other than the
+    /// one of AHTTPConfig</exception>
     constructor Create(const AHTTPConfig: TIAM4DHTTPClientConfig;
-      const ASSLValidator: IIAM4DSSLCertificateValidator); overload;
+      const ASSLValidator: IIAM4DSSLCertificateValidator; AHoldSSLMode: Boolean = True); overload;
 
     /// <summary>
     /// Creates JWKS provider with SSL validation mode (uses default timeouts).
@@ -282,8 +382,12 @@ type
     procedure SetCacheTTL(ASeconds: Integer);
 
     /// <summary>
-    /// Sets SSL validation mode for JWKS and discovery endpoints.
+    /// Sets SSL validation mode for JWKS and discovery endpoints. Created with AHoldSSLMode False,
+    /// the validator of the caller keeps its mode: a TIAM4DSSLCertificateValidator checks the next
+    /// downloads in AMode, another validator refuses their certificates while its mode is not AMode
     /// </summary>
+    /// <exception cref="EIAM4DInvalidConfigurationException">Another mode while the certificate
+    /// validator is held by another component too</exception>
     procedure SetSSLValidationMode(AMode: TIAM4DSSLValidationMode);
 
     /// <summary>
@@ -305,15 +409,30 @@ type
     /// Sets the minimum interval between two JWKS refreshes of the same issuer (default 30 seconds).
     /// </summary>
     /// <remarks>
-    /// Within the interval an unknown kid is rejected without network requests, and a failed refresh is not retried.
-    /// 0 disables the limit (every unknown kid reaches the identity provider): not recommended.
+    /// Within the interval after a successful refresh an unknown kid is rejected without network requests.
+    /// A failed refresh is retried after 1, 2, 4... seconds, or after the Retry-After of the server when
+    /// longer; the interval caps both. 0 disables the limit (every unknown kid reaches the identity
+    /// provider, a failed refresh is retried at the next request): not recommended.
     /// </remarks>
     procedure SetMinRefreshIntervalSeconds(ASeconds: Integer);
 
     /// <summary>
-    /// Sets maximum number of cached keys (default 100). When exceeded, LRU eviction occurs.
+    /// Sets the maximum number of cached keys, of all the issuers together (default 100). A key
+    /// counts once, whatever the lookups it answers (with and without kid). When exceeded, the
+    /// least recently used key is dropped.
     /// </summary>
+    /// <remarks>
+    /// A dropped key comes back with the next JWKS refresh of its issuer, not before the refresh
+    /// interval: meanwhile its tokens are refused. Tokens without kid it verified go to the first key
+    /// of its issuer (of their key type) still cached, the one a refresh would choose among them; with
+    /// none they are refused too. Keep the limit above the keys of all the issuers.
+    /// </remarks>
     procedure SetMaxCachedKeys(ACount: Integer);
+
+    /// <summary>
+    /// Returns the number of cached keys (diagnostics).
+    /// </summary>
+    function CachedKeyCount: Integer;
 
     /// <summary>
     /// Returns the number of negative-cache entries (diagnostics).
@@ -331,6 +450,7 @@ type
   /// Key rotation, refresh and single flight work as for one provider (TIAM4DJWKSProvider handles
   /// several issuers). A client with pinned public keys uses a provider of its own, with its validator.
   /// Enabled by default; Clear drops the providers (the clients keep the ones they hold). Thread-safe.
+  /// After the finalization of the unit it is disabled: Acquire returns nil, Count 0.
   /// </remarks>
   TIAM4DSharedJWKSProviders = class sealed
   private
@@ -341,6 +461,7 @@ type
     class procedure SetEnabled(const AValue: Boolean); static;
     class procedure Initialize; static;
     class procedure Finalize; static;
+    class function TakeItems: TArray<IIAM4DJWKSProvider>; static;
   public
     /// <summary>Key of an HTTP configuration: SSL validation mode and timeouts</summary>
     class function KeyOf(const AHTTPConfig: TIAM4DHTTPClientConfig): string; static;
@@ -365,7 +486,15 @@ implementation
 
 uses
   System.Math,
-  IAMClient4D.Common.Constants;
+  Async.Core,
+  IAMClient4D.Common.Constants,
+  IAMClient4D.Common.PlatformUtils,
+  IAMClient4D.Common.UnitGate;
+
+var
+  // Gate of the singleton (FInstance, FInstanceLock) and of the shared providers (FLock, FItems,
+  // FEnabled): open from the initialization to the finalization
+  GGate: TIAM4DUnitGate;
 
 { EIAM4DJWKSUnavailableException }
 
@@ -386,43 +515,51 @@ end;
 
 class function TIAM4DJWKSProvider.GetInstance: IIAM4DJWKSProvider;
 begin
-  if not Assigned(FInstanceLock) then
+  if not GGate.Enter then
     raise EIAM4DSecurityValidationException.Create(
-      'JWKS singleton not initialized. Unit initialization section has not executed.');
-
-  FInstanceLock.Enter;
+      'JWKS singleton not available: the unit is not initialized or is finalized.');
   try
-    if not Assigned(FInstance) then
-      FInstance := TIAM4DJWKSProvider.Create;
-    Result := FInstance;
+    FInstanceLock.Enter;
+    try
+      if not Assigned(FInstance) then
+        FInstance := TIAM4DJWKSProvider.Create;
+      Result := FInstance;
+    finally
+      FInstanceLock.Leave;
+    end;
   finally
-    FInstanceLock.Leave;
+    GGate.Leave;
   end;
 end;
 
 class procedure TIAM4DJWKSProvider.ReleaseInstance;
+var
+  LReleased: IIAM4DJWKSProvider; // released after the gate
 begin
-  if not Assigned(FInstanceLock) then
-  begin
-    FInstance := nil;
+  // After the finalization: released already
+  if not GGate.Enter then
     Exit;
-  end;
-
-  FInstanceLock.Enter;
   try
-    FInstance := nil;
+    FInstanceLock.Enter;
+    try
+      LReleased := FInstance;
+      FInstance := nil;
+    finally
+      FInstanceLock.Leave;
+    end;
   finally
-    FInstanceLock.Leave;
+    GGate.Leave;
   end;
 end;
 
 procedure TIAM4DJWKSProvider.DoInit(const AHTTPConfig: TIAM4DHTTPClientConfig;
-  const ASSLValidator: IIAM4DSSLCertificateValidator);
+  const ASSLValidator: IIAM4DSSLCertificateValidator; AHoldSSLMode: Boolean);
 begin
+  FKeys := TObjectList<TCachedKey>.Create(True);
   FKeyCache := TDictionary<string, TCachedKey>.Create;
   FMaxCachedKeys := DEFAULT_MAX_CACHED_KEYS;
   FManualKeys := TDictionary<string, TJSONObject>.Create;
-  FNegativeKidCache := TDictionary<string, TDateTime>.Create;
+  FNegativeKidCache := TDictionary<string, Int64>.Create;
   FNegativeTtlSec := 60;
   FMaxNegativeKidEntries := DEFAULT_MAX_NEGATIVE_KID_ENTRIES;
   FIssuerStates := TDictionary<string, TIssuerState>.Create;
@@ -436,10 +573,19 @@ begin
   else
     FSSLValidator := TIAM4DSSLCertificateValidator.Create;
   FHTTPConfig := AHTTPConfig;
+  FSSLMode := AHTTPConfig.SSLValidationMode;
+  FSSLHelper := TIAM4DHTTPClientSSLHelper.Create(FSSLValidator);
+  FSSLModeLock := TCriticalSection.Create;
+  FHoldSSLMode := AHoldSSLMode;
+  // A validator shared with another component of another mode: refused before it changes
+  if AHoldSSLMode then
+    FSSLModeClaim := TIAM4DSSLCertificateValidator.ClaimValidationModeOf(FSSLValidator,
+      FHTTPConfig.SSLValidationMode)
+  // Held by the caller: the validator must already be in the mode of AHTTPConfig
+  else if FSSLValidator.GetValidationMode <> FHTTPConfig.SSLValidationMode then
+    raise EIAM4DInvalidConfigurationException.Create('TIAM4DJWKSProvider: with AHoldSSLMode False the SSL ' +
+      'certificate validator must already be in the SSLValidationMode of AHTTPConfig.');
 
-  FHTTPClient := TIAM4DHTTPClientFactory.CreateHTTPClient(FHTTPConfig);
-
-  SetSSLValidationMode(FHTTPConfig.SSLValidationMode);
 end;
 
 constructor TIAM4DJWKSProvider.Create(const AHTTPConfig: TIAM4DHTTPClientConfig);
@@ -449,12 +595,12 @@ begin
 end;
 
 constructor TIAM4DJWKSProvider.Create(const AHTTPConfig: TIAM4DHTTPClientConfig;
-  const ASSLValidator: IIAM4DSSLCertificateValidator);
+  const ASSLValidator: IIAM4DSSLCertificateValidator; AHoldSSLMode: Boolean);
 begin
   if not Assigned(ASSLValidator) then
     raise EArgumentNilException.Create('ASSLValidator');
   inherited Create;
-  DoInit(AHTTPConfig, ASSLValidator);
+  DoInit(AHTTPConfig, ASSLValidator, AHoldSSLMode);
 end;
 
 constructor TIAM4DJWKSProvider.Create(const ASSLValidationMode: TIAM4DSSLValidationMode);
@@ -465,17 +611,6 @@ end;
 
 destructor TIAM4DJWKSProvider.Destroy;
 begin
-  if Assigned(FHTTPClient) then
-    FHTTPClient.OnValidateServerCertificate := nil;
-
-  if Assigned(FKeyCache) then
-  begin
-    for var LPair in FKeyCache do
-      if Assigned(LPair.Value.Key) then
-        LPair.Value.Key.Free;
-    FKeyCache.Clear;
-  end;
-
   if Assigned(FManualKeys) then
   begin
     for var LPair in FManualKeys do
@@ -487,21 +622,25 @@ begin
     FNegativeKidCache.Clear;
 
   FreeAndNil(FKeyCache);
+  FreeAndNil(FKeys);
   FreeAndNil(FManualKeys);
   FreeAndNil(FNegativeKidCache);
   FreeAndNil(FIssuerStates);
   FreeAndNil(FStaticJWKSUris);
   FreeAndNil(FRefreshSync);
-  FreeAndNil(FHTTPClient);
+  FreeAndNil(FSSLModeLock);
+  FreeAndNil(FSSLHelper);
 
+  // The claim before the validator
+  FSSLModeClaim := nil;
   FSSLValidator := nil;
 
   inherited;
 end;
 
-function TIAM4DJWKSProvider.GetUtcNow: TDateTime;
+class function TIAM4DJWKSProvider.NowMs: Int64;
 begin
-  Result := TDateTime.NowUTC;
+  Result := TIAM4DPlatformUtils.MonotonicMilliseconds;
 end;
 
 function TIAM4DJWKSProvider.NormalizeIssuer(const AIssuer: string): string;
@@ -524,13 +663,13 @@ end;
 procedure TIAM4DJWKSProvider.PutKidNegCache(const AIssuer, AKeyId: string);
 var
   LK: string;
-  LNow: TDateTime;
+  LNow: Int64;
 begin
   if AKeyId = '' then
     Exit;
 
   LK := MakeNegKey(AIssuer, AKeyId);
-  LNow := GetUtcNow;
+  LNow := NowMs;
   FCacheLock.BeginWrite;
   try
     if (FNegativeKidCache.Count >= FMaxNegativeKidEntries) and not FNegativeKidCache.ContainsKey(LK) then
@@ -541,18 +680,18 @@ begin
   end;
 end;
 
-procedure TIAM4DJWKSProvider.PruneNegativeKidCache(const ANow: TDateTime; AMaxEntries: Integer);
+procedure TIAM4DJWKSProvider.PruneNegativeKidCache(ANow: Int64; AMaxEntries: Integer);
 var
-  LPair: TPair<string, TDateTime>;
+  LPair: TPair<string, Int64>;
   LExpired: TList<string>;
   LKey, LOldestKey: string;
-  LOldest: TDateTime;
+  LOldest: Int64;
 begin
   // Called inside the write lock: drops expired entries, then the oldest ones down to AMaxEntries
   LExpired := TList<string>.Create;
   try
     for LPair in FNegativeKidCache do
-      if SecondsBetween(ANow, LPair.Value) > FNegativeTtlSec then
+      if (ANow - LPair.Value) div 1000 > FNegativeTtlSec then
         LExpired.Add(LPair.Key);
     for LKey in LExpired do
       FNegativeKidCache.Remove(LKey);
@@ -562,7 +701,7 @@ begin
 
   while FNegativeKidCache.Count > AMaxEntries do
   begin
-    LOldest := MaxDateTime;
+    LOldest := High(Int64);
     LOldestKey := '';
     for LPair in FNegativeKidCache do
       if LPair.Value < LOldest then
@@ -581,14 +720,14 @@ begin
   Result := NormalizeIssuer(AIssuer) + '|' + AKeyId;
 end;
 
-function TIAM4DJWKSProvider.IsKeyUsable(const AEntry: TCachedKey; AAllowStale: Boolean): Boolean;
+function TIAM4DJWKSProvider.IsKeyUsable(AEntry: TCachedKey; AAllowStale: Boolean): Boolean;
 var
   LElapsedSeconds: Int64;
 begin
   if not Assigned(AEntry.Key) then
     Exit(False);
 
-  LElapsedSeconds := SecondsBetween(GetUtcNow, AEntry.FetchedAt);
+  LElapsedSeconds := (NowMs - AEntry.FetchedAt) div 1000;
   if AAllowStale then
     Result := LElapsedSeconds <= Int64(FCacheTTL) + MAX_STALE_KEY_SECONDS
   else
@@ -603,7 +742,7 @@ end;
 function TIAM4DJWKSProvider.IsKidNegCached(const AIssuer, AKeyId: string): Boolean;
 var
   LK: string;
-  LTS: TDateTime;
+  LTS: Int64;
   LNeedsRemoval: Boolean;
 begin
   if AKeyId = '' then
@@ -615,7 +754,7 @@ begin
   try
     if FNegativeKidCache.TryGetValue(LK, LTS) then
     begin
-      Result := SecondsBetween(GetUtcNow, LTS) <= FNegativeTtlSec;
+      Result := (NowMs - LTS) div 1000 <= FNegativeTtlSec;
       LNeedsRemoval := not Result;
     end
     else
@@ -669,26 +808,23 @@ function TIAM4DJWKSProvider.TryGetKeyFromCache(const AIssuer, AKeyId: string; AA
 var
   LLookup: string;
   LEntry: TCachedKey;
-  LNow: TDateTime;
+  LNow: Int64;
   LTouch: Boolean;
 begin
   Result := False;
   AKey := nil;
   LTouch := False;
   LLookup := MakeKeyLookup(AIssuer, AKeyId);
-  LNow := GetUtcNow;
+  LNow := NowMs;
 
   FCacheLock.BeginRead;
   try
-    if FKeyCache.TryGetValue(LLookup, LEntry) then
+    if FKeyCache.TryGetValue(LLookup, LEntry) and IsKeyUsable(LEntry, AAllowStale) then
     begin
-      if IsKeyUsable(LEntry, AAllowStale) then
-      begin
-        AKey := LEntry.Key.Clone as TJSONObject;
-        Result := True;
-        // LRU to the second: a hit takes the exclusive lock at most once a second per key
-        LTouch := MilliSecondsBetween(LNow, LEntry.LastUsedAt) >= 1000;
-      end;
+      AKey := LEntry.Key.Clone as TJSONObject;
+      Result := True;
+      // LRU to the second: a hit takes the exclusive lock at most once a second per key
+      LTouch := LNow - LEntry.LastUsedAt >= 1000;
     end;
   finally
     FCacheLock.EndRead;
@@ -698,74 +834,79 @@ begin
   begin
     FCacheLock.BeginWrite;
     try
+      // Looked up again: the key may have been replaced or dropped between the two locks
       if FKeyCache.TryGetValue(LLookup, LEntry) then
-      begin
         LEntry.LastUsedAt := LNow;
-        FKeyCache[LLookup] := LEntry;
-      end;
     finally
       FCacheLock.EndWrite;
     end;
   end;
 end;
 
-procedure TIAM4DJWKSProvider.PutKeyInCache(const AIssuer, AKid, AJWKSUri: string; AKey: TJSONObject);
+destructor TIAM4DJWKSProvider.TCachedKey.Destroy;
+begin
+  Key.Free;
+  inherited;
+end;
+
+procedure TIAM4DJWKSProvider.RemoveCachedKey(AKey: TCachedKey);
+var
+  LLookup: string;
+begin
+  // A key and its lookups leave the cache together
+  for LLookup in AKey.Lookups do
+    FKeyCache.Remove(LLookup);
+  FKeys.Remove(AKey);
+end;
+
+procedure TIAM4DJWKSProvider.PutKeyInCache(const AIssuer: string; const ALookups: TArray<string>;
+  AKey: TJSONObject);
 var
   LEntry: TCachedKey;
   LLookup: string;
-  LExisting: TCachedKey;
 begin
-  // Called inside the write lock
-  LLookup := MakeKeyLookup(AIssuer, AKid);
-
-  if FKeyCache.TryGetValue(LLookup, LExisting) then
-  begin
-    if Assigned(LExisting.Key) then
-      LExisting.Key.Free;
-    FKeyCache.Remove(LLookup);
-  end;
-
-  while FKeyCache.Count >= FMaxCachedKeys do
+  // The limit counts keys, not lookups: a key with a kid has four
+  while FKeys.Count >= FMaxCachedKeys do
     EvictLRUKey;
 
-  LEntry.Key := AKey.Clone as TJSONObject;
-  LEntry.Issuer := AIssuer;
-  LEntry.Kid := AKid;
-  LEntry.JWKSUri := AJWKSUri;
-  LEntry.FetchedAt := GetUtcNow;
-  LEntry.LastUsedAt := LEntry.FetchedAt;
+  LEntry := TCachedKey.Create;
+  try
+    LEntry.Key := AKey.Clone as TJSONObject;
+    LEntry.Issuer := AIssuer;
+    LEntry.FetchedAt := NowMs;
+    LEntry.LastUsedAt := LEntry.FetchedAt;
+    FKeys.Add(LEntry);
+  except
+    LEntry.Free;
+    raise;
+  end;
 
-  FKeyCache.Add(LLookup, LEntry);
+  for LLookup in ALookups do
+    if not FKeyCache.ContainsKey(LLookup) then
+    begin
+      FKeyCache.Add(LLookup, LEntry);
+      LEntry.Lookups := LEntry.Lookups + [LLookup];
+    end;
 end;
 
-procedure TIAM4DJWKSProvider.StoreIssuerKeys(const AIssuer, AJWKSUri: string; const AJWKS: TJSONObject);
+procedure TIAM4DJWKSProvider.StoreIssuerKeys(const AIssuer: string; const AJWKS: TJSONObject);
 var
-  LPair: TPair<string, TCachedKey>;
-  LDropped: TList<string>;
-  LLookup, LKid: string;
   LKeys: TJSONArray;
   LValue: TJSONValue;
   LKey: TJSONObject;
-  LFamily, LId: string;
+  LKid, LFamily, LId, LLookup: string;
+  LIds, LLookups: TArray<string>;
+  LFree: Boolean;
+  I: Integer;
 begin
   LKeys := AJWKS.GetValue<TJSONArray>('keys', nil);
 
   FCacheLock.BeginWrite;
   try
     // The fetched set replaces the previous one: keys no longer published stop validating
-    LDropped := TList<string>.Create;
-    try
-      for LPair in FKeyCache do
-        if LPair.Value.Issuer = AIssuer then
-          LDropped.Add(LPair.Key);
-      for LLookup in LDropped do
-      begin
-        FKeyCache[LLookup].Key.Free;
-        FKeyCache.Remove(LLookup);
-      end;
-    finally
-      LDropped.Free;
-    end;
+    for I := FKeys.Count - 1 downto 0 do
+      if FKeys[I].Issuer = AIssuer then
+        RemoveCachedKey(FKeys[I]);
 
     if not Assigned(LKeys) then
       Exit;
@@ -782,13 +923,22 @@ begin
       // and the same two without kid (tokens without kid)
       LKid := LKey.GetValue<string>('kid', '');
       LFamily := KeyFamilyOfKey(LKey);
-      for LId in [LKid, KeyLookupId(LKid, LFamily)] do
-        if not FKeyCache.ContainsKey(MakeKeyLookup(AIssuer, LId)) then
-          PutKeyInCache(AIssuer, LId, AJWKSUri, LKey);
+      LIds := [LKid, KeyLookupId(LKid, LFamily)];
       if LKid <> '' then
-        for LId in ['', KeyLookupId('', LFamily)] do
-          if not FKeyCache.ContainsKey(MakeKeyLookup(AIssuer, LId)) then
-            PutKeyInCache(AIssuer, LId, AJWKSUri, LKey);
+        LIds := LIds + ['', KeyLookupId('', LFamily)];
+      LLookups := nil;
+      LFree := False;
+      for LId in LIds do
+      begin
+        LLookup := MakeKeyLookup(AIssuer, LId);
+        LLookups := LLookups + [LLookup];
+        LFree := LFree or not FKeyCache.ContainsKey(LLookup);
+      end;
+      // No lookup left (same kid and family as a key before it): never returned, not stored.
+      // All the lookups are passed: those that an eviction of a key of this issuer frees in
+      // PutKeyInCache (without kid, when no other key takes them) go to this key
+      if LFree then
+        PutKeyInCache(AIssuer, LLookups, LKey);
     end;
   finally
     FCacheLock.EndWrite;
@@ -797,36 +947,47 @@ end;
 
 procedure TIAM4DJWKSProvider.EvictLRUKey;
 var
-  LOldestKey: string;
-  LOldestTime: TDateTime;
-  LPair: TPair<string, TCachedKey>;
-  LEntry: TCachedKey;
+  LOldest, LEntry: TCachedKey;
+  LIssuer, LPrefix, LLookup, LId: string;
+  LKeyless: TArray<string>;
 begin
-  if FKeyCache.Count = 0 then
+  // Among keys used at the same time, the one stored first
+  LOldest := nil;
+  for LEntry in FKeys do
+    if (LOldest = nil) or (LEntry.LastUsedAt < LOldest.LastUsedAt) then
+      LOldest := LEntry;
+  if not Assigned(LOldest) then
     Exit;
 
-  LOldestTime := MaxDateTime;
-  LOldestKey := '';
-
-  for LPair in FKeyCache do
+  // Lookups without kid: issuer|'' (any key) and issuer|#1family (see StoreIssuerKeys)
+  LIssuer := LOldest.Issuer;
+  LPrefix := MakeKeyLookup(LIssuer, '');
+  LKeyless := nil;
+  for LLookup in LOldest.Lookups do
   begin
-    if LPair.Value.LastUsedAt < LOldestTime then
-    begin
-      LOldestTime := LPair.Value.LastUsedAt;
-      LOldestKey := LPair.Key;
-    end;
+    LId := LLookup.Substring(LPrefix.Length);
+    if (LId = '') or LId.StartsWith(#1) then
+      LKeyless := LKeyless + [LLookup];
   end;
+  // Frees LOldest
+  RemoveCachedKey(LOldest);
 
-  if LOldestKey <> '' then
+  // The keys of an issuer are in FKeys in the order of its JWKS: the first match is the key a
+  // refresh would give the lookup, among those still cached. None: the lookup stays out
+  for LLookup in LKeyless do
   begin
-    if FKeyCache.TryGetValue(LOldestKey, LEntry) then
-      if Assigned(LEntry.Key) then
-        LEntry.Key.Free;
-    FKeyCache.Remove(LOldestKey);
+    LId := LLookup.Substring(LPrefix.Length);
+    for LEntry in FKeys do
+      if (LEntry.Issuer = LIssuer) and ((LId = '') or (KeyLookupId('', KeyFamilyOfKey(LEntry.Key)) = LId)) then
+      begin
+        FKeyCache.Add(LLookup, LEntry);
+        LEntry.Lookups := LEntry.Lookups + [LLookup];
+        Break;
+      end;
   end;
 end;
 
-function TIAM4DJWKSProvider.DiscoverJWKSUri(const AIssuer: string): string;
+function TIAM4DJWKSProvider.DiscoverJWKSUri(const AClient: THTTPClient; const AIssuer: string): string;
 var
   LDiscoveryUrl: string;
   LResponse: IHTTPResponse;
@@ -839,12 +1000,13 @@ begin
 
   // Every failure here is on the identity provider side, never on the token
   try
-    LResponse := TIAM4DHTTPClientFactory.GetWithRetry(FHTTPClient, LDiscoveryUrl, nil, 3);
+    LResponse := TIAM4DHTTPClientFactory.GetWithRetry(AClient, LDiscoveryUrl, nil, 3, MAX_RESPONSE_BYTES,
+      MAX_RETRY_AFTER_SECONDS);
 
     if (Integer(LResponse.StatusCode) < 200) or (Integer(LResponse.StatusCode) > 299) then
-      raise EIAM4DJWKSUnavailableException.CreateFmt(
+      raise EIAM4DJWKSUnavailableException.Create(Format(
         'OpenID discovery failed for issuer "%s": %d %s. URL: %s',
-        [AIssuer, Integer(LResponse.StatusCode), LResponse.StatusText, LDiscoveryUrl]);
+        [AIssuer, Integer(LResponse.StatusCode), LResponse.StatusText, LDiscoveryUrl]), RetryAfterOf(LResponse));
 
     LResponseText := LResponse.ContentAsString(TEncoding.UTF8);
     LDiscoveryJSON := TIAM4DJSONUtils.SafeParseJSONObject(LResponseText, 'OpenID discovery response');
@@ -870,15 +1032,16 @@ begin
       LDiscoveryJSON.Free;
     end;
   except
+    // RetryAfterSeconds: the Retry-After of the server (ServerRetryAfterOf)
     on E: EIAM4DJWKSUnavailableException do
-      raise EIAM4DJWKSUnavailableException.Create(E.Message, FMinRefreshIntervalSec);
+      raise;
     on E: Exception do
       raise EIAM4DJWKSUnavailableException.Create(Format(
-        'Error during OpenID discovery for issuer "%s": %s', [AIssuer, E.Message]), FMinRefreshIntervalSec);
+        'Error during OpenID discovery for issuer "%s": %s', [AIssuer, E.Message]), TimeoutRetryAfterOf(E));
   end;
 end;
 
-function TIAM4DJWKSProvider.FetchJWKS(const AJWKSUri: string): TJSONObject;
+function TIAM4DJWKSProvider.FetchJWKS(const AClient: THTTPClient; const AJWKSUri: string): TJSONObject;
 var
   LResponse: IHTTPResponse;
   LResponseText: string;
@@ -886,12 +1049,13 @@ begin
   // Every failure here is on the identity provider side, never on the token
   Result := nil;
   try
-    LResponse := TIAM4DHTTPClientFactory.GetWithRetry(FHTTPClient, AJWKSUri, nil, 3);
+    LResponse := TIAM4DHTTPClientFactory.GetWithRetry(AClient, AJWKSUri, nil, 3, MAX_RESPONSE_BYTES,
+      MAX_RETRY_AFTER_SECONDS);
 
     if (Integer(LResponse.StatusCode) < 200) or (Integer(LResponse.StatusCode) > 299) then
-      raise EIAM4DJWKSUnavailableException.CreateFmt(
+      raise EIAM4DJWKSUnavailableException.Create(Format(
         'Failed to fetch JWKS: %d %s. URL: %s',
-        [Integer(LResponse.StatusCode), LResponse.StatusText, AJWKSUri]);
+        [Integer(LResponse.StatusCode), LResponse.StatusText, AJWKSUri]), RetryAfterOf(LResponse));
 
     LResponseText := LResponse.ContentAsString(TEncoding.UTF8);
     Result := TIAM4DJSONUtils.SafeParseJSONObject(LResponseText, 'JWKS response');
@@ -902,21 +1066,22 @@ begin
     on E: Exception do
     begin
       FreeAndNil(Result);
+      // RetryAfterSeconds: the Retry-After of the server (ServerRetryAfterOf)
       if E is EIAM4DJWKSUnavailableException then
-        raise EIAM4DJWKSUnavailableException.Create(E.Message, FMinRefreshIntervalSec);
+        raise;
       raise EIAM4DJWKSUnavailableException.Create(Format(
-        'Error fetching JWKS from "%s": %s', [AJWKSUri, E.Message]), FMinRefreshIntervalSec);
+        'Error fetching JWKS from "%s": %s', [AJWKSUri, E.Message]), TimeoutRetryAfterOf(E));
     end;
   end;
 end;
 
 function TIAM4DJWKSProvider.IsSigningKey(const AKey: TJSONObject): Boolean;
 var
-  LKty: string;
   LUse, LKeyOps, LOp: TJSONValue;
 begin
-  LKty := AKey.GetValue<string>('kty', '');
-  if (LKty <> 'RSA') and (LKty <> 'EC') then
+  // RSA or EC with the parameters the verifiers read: a key they refuse (no n, a curve without x)
+  // would take the lookups of a valid key published after it
+  if not TIAM4DJWKReader.IsUsablePublicKey(AKey) then
     Exit(False);
 
   // RFC 7517 4.2: a key with "use" other than "sig" is not for signatures
@@ -1006,15 +1171,17 @@ function TIAM4DJWKSProvider.BeginRefresh(const AIssuer, AKeyId: string; out AKey
   out AJWKSUri: string): Boolean;
 var
   LState: TIssuerState;
-  LNow: TDateTime;
+  LNow: Int64;
   LPair: TPair<string, TIssuerState>;
   LOldestIssuer: string;
-  LOldest: TDateTime;
+  LOldest: Int64;
   LElapsedMs: Int64;
+  LRetrySec: Integer;
   LWaitMs, LDeadline, LNowTick: UInt64;
 begin
-  // True: the caller refreshes the JWKS and then calls EndRefresh. False: AKey is set.
-  // Raises when the key is missing and the issuer was refreshed within the interval.
+  // True: the caller refreshes the JWKS and then calls EndRefresh or FailRefresh. False: AKey is set.
+  // Raises when the key is missing and the issuer was refreshed within the interval, or failed
+  // before its RetryAt.
   AKey := nil;
   AJWKSUri := '';
   // A refresh is a discovery and a JWKS request, each bounded by the HTTP timeouts: the wait for
@@ -1043,27 +1210,36 @@ begin
         Exit(False);
     end;
 
-    LNow := GetUtcNow;
-    LElapsedMs := MilliSecondsBetween(LNow, LState.LastRefreshAt);
-    if (LState.LastRefreshAt <> 0) and (LElapsedMs < Int64(FMinRefreshIntervalSec) * 1000) then
+    LNow := NowMs;
+    LElapsedMs := LNow - LState.LastRefreshAt;
+    // After a failure: no attempt before RetryAt (FailRefresh), then at once
+    if LState.Failures > 0 then
+    begin
+      if LNow < LState.RetryAt then
+      begin
+        if TryGetKeyFromCache(AIssuer, AKeyId, True, AKey) then
+          Exit(False);
+        LRetrySec := Integer((LState.RetryAt - LNow + 999) div 1000);
+        raise EIAM4DJWKSUnavailableException.Create(Format(
+          'JWKS of issuer "%s" not available, next attempt in %d seconds. Last error: %s',
+          [AIssuer, LRetrySec, LState.LastError]), LRetrySec);
+      end;
+    end
+    else if LState.Refreshed and (LElapsedMs < Int64(FMinRefreshIntervalSec) * 1000) then
     begin
       if TryGetKeyFromCache(AIssuer, AKeyId, True, AKey) then
         Exit(False);
-      if LState.LastError <> '' then
-        raise EIAM4DJWKSUnavailableException.Create(Format(
-          'JWKS of issuer "%s" not available, next attempt within %d seconds. Last error: %s',
-          [AIssuer, FMinRefreshIntervalSec, LState.LastError]),
-          (Int64(FMinRefreshIntervalSec) * 1000 - LElapsedMs + 999) div 1000);
       raise EIAM4DJWKSKeyNotFoundException.CreateFmt(
         'Public key with kid "%s" not found for issuer "%s" (JWKS refreshed less than %d seconds ago).',
         [DisplayKeyId(AKeyId), AIssuer, FMinRefreshIntervalSec], ecJWKSKeyNotFound);
     end;
 
-    // Bounded: drop the idle issuer refreshed least recently
+    // Bounded: drop the idle issuer refreshed least recently, its interval and backoff with it (a request
+    // that needs its JWKS refreshes it at once)
     if (FIssuerStates.Count >= MAX_ISSUER_STATES) and not FIssuerStates.ContainsKey(AIssuer) then
     begin
       LOldestIssuer := '';
-      LOldest := MaxDateTime;
+      LOldest := High(Int64);
       for LPair in FIssuerStates do
         if (not LPair.Value.RefreshInProgress) and (LPair.Value.LastRefreshAt < LOldest) then
         begin
@@ -1074,11 +1250,12 @@ begin
         FIssuerStates.Remove(LOldestIssuer);
     end;
 
-    if not FStaticJWKSUris.TryGetValue(AIssuer, AJWKSUri) and
-       (LState.JWKSUri <> '') and (SecondsBetween(LNow, LState.DiscoveredAt) <= FCacheTTL) then
+    if not FStaticJWKSUris.TryGetValue(AIssuer, AJWKSUri) and (LState.JWKSUri <> '') and
+       LState.Discovered and ((LNow - LState.DiscoveredAt) div 1000 <= FCacheTTL) then
       AJWKSUri := LState.JWKSUri;
     LState.RefreshInProgress := True;
     LState.LastRefreshAt := LNow;
+    LState.Refreshed := True;
     FIssuerStates.AddOrSetValue(AIssuer, LState);
     Result := True;
   finally
@@ -1086,8 +1263,7 @@ begin
   end;
 end;
 
-procedure TIAM4DJWKSProvider.EndRefresh(const AIssuer, AJWKSUri: string; ADiscovered: Boolean;
-  const AError: string);
+procedure TIAM4DJWKSProvider.EndRefresh(const AIssuer, AJWKSUri: string; ADiscovered: Boolean);
 var
   LState: TIssuerState;
 begin
@@ -1096,11 +1272,14 @@ begin
     if FIssuerStates.TryGetValue(AIssuer, LState) then
     begin
       LState.RefreshInProgress := False;
-      LState.LastError := AError;
-      // Empty after a failure: the next refresh runs the discovery again
+      LState.LastError := '';
+      LState.Failures := 0;
       LState.JWKSUri := AJWKSUri;
       if ADiscovered then
-        LState.DiscoveredAt := GetUtcNow;
+      begin
+        LState.DiscoveredAt := NowMs;
+        LState.Discovered := True;
+      end;
       FIssuerStates[AIssuer] := LState;
     end;
     TMonitor.PulseAll(FRefreshSync);
@@ -1109,18 +1288,75 @@ begin
   end;
 end;
 
+function TIAM4DJWKSProvider.FailRefresh(const AIssuer, AError: string; AServerRetryAfter: Integer): Integer;
+var
+  LState: TIssuerState;
+  LFailures: Integer;
+begin
+  TMonitor.Enter(FRefreshSync);
+  try
+    // A refresh in progress keeps its state (BeginRefresh, ClearCache): not found only if never begun
+    if not FIssuerStates.TryGetValue(AIssuer, LState) then
+      LState := Default(TIssuerState);
+    LFailures := Min(LState.Failures + 1, MAX_BACKOFF_FAILURES);
+    // 1, 2, 4... seconds; the server may ask for more; the refresh interval bounds both
+    Result := Min(Max(Min(1 shl (LFailures - 1), FMinRefreshIntervalSec), AServerRetryAfter),
+      FMinRefreshIntervalSec);
+    if FIssuerStates.ContainsKey(AIssuer) then
+    begin
+      LState.RefreshInProgress := False;
+      LState.LastError := AError;
+      LState.Failures := LFailures;
+      LState.RetryAt := NowMs + Int64(Result) * 1000;
+      // The next refresh runs the discovery again
+      LState.JWKSUri := '';
+      FIssuerStates[AIssuer] := LState;
+    end;
+    TMonitor.PulseAll(FRefreshSync);
+  finally
+    TMonitor.Exit(FRefreshSync);
+  end;
+end;
+
+class function TIAM4DJWKSProvider.ServerRetryAfterOf(AError: Exception): Integer;
+begin
+  if AError is EIAM4DJWKSUnavailableException then
+    Result := Max(EIAM4DJWKSUnavailableException(AError).RetryAfterSeconds, 0)
+  else
+    Result := 0;
+end;
+
+class function TIAM4DJWKSProvider.RetryAfterOf(const AResponse: IHTTPResponse): Integer;
+begin
+  if not TIAM4DHTTPClientFactory.TryParseRetryAfter(AResponse.HeaderValue['Retry-After'], Result) then
+    Result := 0;
+end;
+
+class function TIAM4DJWKSProvider.TimeoutRetryAfterOf(AError: Exception): Integer;
+begin
+  if AError is EIAM4DNetworkTimeoutException then
+    Result := TIMEOUT_RETRY_AFTER_SECONDS
+  else
+    Result := 0;
+end;
+
 function TIAM4DJWKSProvider.RefreshKeys(const AIssuer, AKeyId, AFamily: string; var AJWKSUri: string;
   out ADiscovered: Boolean): TJSONObject;
 var
   LJWKS: TJSONObject;
+  LClient: THTTPClient;
 begin
   ADiscovered := AJWKSUri = '';
-  if ADiscovered then
-    AJWKSUri := DiscoverJWKSUri(AIssuer);
-
-  LJWKS := FetchJWKS(AJWKSUri);
+  LClient := NewFetchClient;
   try
-    StoreIssuerKeys(AIssuer, AJWKSUri, LJWKS);
+    if ADiscovered then
+      AJWKSUri := DiscoverJWKSUri(LClient, AIssuer);
+    LJWKS := FetchJWKS(LClient, AJWKSUri);
+  finally
+    LClient.Free;
+  end;
+  try
+    StoreIssuerKeys(AIssuer, LJWKS);
     Result := FindKeyInJWKS(LJWKS, AKeyId, AFamily);
   finally
     LJWKS.Free;
@@ -1164,7 +1400,8 @@ begin
   LSelf := Self;
   TInterlocked.Increment(GBackgroundRefreshes);
   try
-    TThread.CreateAnonymousThread(
+    // On the pool of the library: a host that sets TAsyncCore.ThreadPool waits for it when it frees the pool
+    TAsyncCore.RunTask(
       procedure
       var
         LJWKSUri: string;
@@ -1175,22 +1412,26 @@ begin
           LDiscovered := False;
           try
             RefreshKeys(AIssuer, AKeyId, AFamily, LJWKSUri, LDiscovered).Free;
-            EndRefresh(AIssuer, LJWKSUri, LDiscovered, '');
+            EndRefresh(AIssuer, LJWKSUri, LDiscovered);
           except
-            // Kept for the next attempt after the interval; the stale keys stay usable
+            // Tried again after the backoff; the stale keys stay usable
             on E: Exception do
-              EndRefresh(AIssuer, '', False, E.Message);
+              FailRefresh(AIssuer, E.Message, ServerRetryAfterOf(E));
           end;
         finally
           // May free the provider: nothing of it is used afterwards
           LSelf := nil;
           TInterlocked.Decrement(GBackgroundRefreshes);
         end;
-      end).Start;
+      end);
   except
-    TInterlocked.Decrement(GBackgroundRefreshes);
-    EndRefresh(AIssuer, '', False, 'background refresh not started');
-    raise;
+    // The thread cannot start (pool shut down, no resources): not an error of the token nor of
+    // the identity provider. The stale key is served and the refresh tried again after the backoff
+    on E: Exception do
+    begin
+      TInterlocked.Decrement(GBackgroundRefreshes);
+      FailRefresh(AIssuer, 'background refresh not started: ' + E.Message, 0);
+    end;
   end;
   Result := True;
 end;
@@ -1202,6 +1443,7 @@ var
   LDiscovered: Boolean;
   LLookupId: string;
   LStaleKey, LOtherKey: TJSONObject;
+  LRetrySec: Integer;
 begin
   LNormalizedIssuer := NormalizeIssuer(AIssuer);
 
@@ -1236,11 +1478,11 @@ begin
         except
           on E: Exception do
           begin
-            EndRefresh(LNormalizedIssuer, '', False, E.Message);
+            FailRefresh(LNormalizedIssuer, E.Message, ServerRetryAfterOf(E));
             Exit(LStaleKey);
           end;
         end;
-        EndRefresh(LNormalizedIssuer, LJWKSUri, LDiscovered, '');
+        EndRefresh(LNormalizedIssuer, LJWKSUri, LDiscovered);
         if Assigned(Result) then
         begin
           FreeAndNil(LStaleKey);
@@ -1268,14 +1510,17 @@ begin
   except
     on E: Exception do
     begin
-      EndRefresh(LNormalizedIssuer, '', False, E.Message);
+      LRetrySec := FailRefresh(LNormalizedIssuer, E.Message, ServerRetryAfterOf(E));
       // Identity provider failing: keep using the keys fetched before
       if TryGetKeyFromCache(LNormalizedIssuer, LLookupId, True, Result) then
         Exit;
+      // From the Retry-After of the server to the seconds before the next attempt
+      if E is EIAM4DJWKSUnavailableException then
+        EIAM4DJWKSUnavailableException(E).FRetryAfterSeconds := LRetrySec;
       raise;
     end;
   end;
-  EndRefresh(LNormalizedIssuer, LJWKSUri, LDiscovered, '');
+  EndRefresh(LNormalizedIssuer, LJWKSUri, LDiscovered);
 
   if Assigned(Result) then
     Exit;
@@ -1331,7 +1576,13 @@ procedure TIAM4DJWKSProvider.SetNegativeKidTTLSeconds(ASeconds: Integer);
 begin
   if ASeconds < 0 then
     raise EIAM4DSecurityValidationException.Create('Negative kid TTL must be >= 0');
-  FNegativeTtlSec := ASeconds;
+
+  FCacheLock.BeginWrite;
+  try
+    FNegativeTtlSec := ASeconds;
+  finally
+    FCacheLock.EndWrite;
+  end;
 end;
 
 procedure TIAM4DJWKSProvider.SetMaxNegativeKidEntries(ACount: Integer);
@@ -1343,7 +1594,7 @@ begin
   try
     FMaxNegativeKidEntries := ACount;
     if FNegativeKidCache.Count > FMaxNegativeKidEntries then
-      PruneNegativeKidCache(GetUtcNow, FMaxNegativeKidEntries);
+      PruneNegativeKidCache(NowMs, FMaxNegativeKidEntries);
   finally
     FCacheLock.EndWrite;
   end;
@@ -1374,7 +1625,6 @@ end;
 
 procedure TIAM4DJWKSProvider.ClearCache;
 var
-  LEntry: TCachedKey;
   LPair: TPair<string, TIssuerState>;
   LIdle: TList<string>;
   LIssuer: string;
@@ -1384,12 +1634,8 @@ begin
 
   FCacheLock.BeginWrite;
   try
-    for LEntry in FKeyCache.Values do
-    begin
-      if Assigned(LEntry.Key) then
-        LEntry.Key.Free;
-    end;
     FKeyCache.Clear;
+    FKeys.Clear;
 
     if Assigned(FNegativeKidCache) then
       FNegativeKidCache.Clear;
@@ -1430,26 +1676,37 @@ end;
 
 procedure TIAM4DJWKSProvider.SetSSLValidationMode(AMode: TIAM4DSSLValidationMode);
 begin
-  FSSLValidator.SetValidationMode(AMode);
-
-  FCacheLock.BeginWrite;
+  // One change at a time; the next refresh creates its HTTP client for the new mode
+  FSSLModeLock.Enter;
   try
-    if TIAM4DHTTPClientSSLHelper.IsCallbackNeeded(AMode, FSSLValidator) then
-      FHTTPClient.OnValidateServerCertificate := ValidateServerCertificate
-    else
-      FHTTPClient.OnValidateServerCertificate := nil;
+    if Assigned(FSSLModeClaim) then
+      (FSSLValidator as TIAM4DSSLCertificateValidator).ChangeClaimedValidationMode(FSSLModeClaim, AMode)
+    // The mode of a validator held by the caller is the caller's: only the requests of the provider
+    // change mode
+    else if FHoldSSLMode then
+      FSSLValidator.SetValidationMode(AMode);
+    FSSLMode := AMode;
   finally
-    FCacheLock.EndWrite;
+    FSSLModeLock.Leave;
   end;
 end;
 
-procedure TIAM4DJWKSProvider.ValidateServerCertificate(
-  const Sender: TObject;
-  const ARequest: TURLRequest;
-  const Certificate: TCertificate;
-  var Accepted: Boolean);
+function TIAM4DJWKSProvider.NewFetchClient: THTTPClient;
+var
+  LMode: TIAM4DSSLValidationMode;
 begin
-  Accepted := FSSLValidator.ValidateCertificate(Certificate, Accepted);
+  // The mode of this refresh: a mode change meanwhile does not change how it is checked
+  FSSLModeLock.Enter;
+  try
+    LMode := FSSLMode;
+  finally
+    FSSLModeLock.Leave;
+  end;
+  Result := TIAM4DHTTPClientFactory.CreateHTTPClient(FHTTPConfig);
+  if TIAM4DHTTPClientSSLHelper.IsCallbackNeeded(LMode, FSSLValidator) then
+    Result.OnValidateServerCertificate := FSSLHelper.HandlerFor(LMode)
+  else
+    Result.OnValidateServerCertificate := nil;
 end;
 
 procedure TIAM4DJWKSProvider.TryPrefetch(const AIssuer: string);
@@ -1470,10 +1727,20 @@ begin
   FCacheLock.BeginWrite;
   try
     FMaxCachedKeys := ACount;
-    while FKeyCache.Count > FMaxCachedKeys do
+    while FKeys.Count > FMaxCachedKeys do
       EvictLRUKey;
   finally
     FCacheLock.EndWrite;
+  end;
+end;
+
+function TIAM4DJWKSProvider.CachedKeyCount: Integer;
+begin
+  FCacheLock.BeginRead;
+  try
+    Result := FKeys.Count;
+  finally
+    FCacheLock.EndRead;
   end;
 end;
 
@@ -1502,67 +1769,107 @@ class function TIAM4DSharedJWKSProviders.Acquire(const AHTTPConfig: TIAM4DHTTPCl
   const AIssuer, AJWKSUri: string): IIAM4DJWKSProvider;
 var
   LKey: string;
-  LProvider: TIAM4DJWKSProvider;
 begin
   Result := nil;
-  LKey := KeyOf(AHTTPConfig);
-  FLock.Acquire;
+  // After the finalization (a client configured by a thread that outlives the unit): as disabled
+  if not GGate.Enter then
+    Exit;
   try
-    if not FEnabled then
-      Exit;
-    if not FItems.TryGetValue(LKey, Result) then
-    begin
-      Result := TIAM4DJWKSProvider.Create(AHTTPConfig);
-      FItems.Add(LKey, Result);
+    LKey := KeyOf(AHTTPConfig);
+    FLock.Acquire;
+    try
+      if not FEnabled then
+        Exit;
+      if not FItems.TryGetValue(LKey, Result) then
+      begin
+        Result := TIAM4DJWKSProvider.Create(AHTTPConfig);
+        FItems.Add(LKey, Result);
+      end;
+    finally
+      FLock.Release;
     end;
-    // jwks_uri of the discovery of the client: no second discovery request
-    LProvider := Result as TIAM4DJWKSProvider;
-    if not (AIssuer.Trim.IsEmpty or AJWKSUri.Trim.IsEmpty) then
-      LProvider.SetJWKSUri(AIssuer, AJWKSUri);
   finally
-    FLock.Release;
+    GGate.Leave;
   end;
+  // jwks_uri of the discovery of the client: no second discovery request. On the reference held here
+  if not (AIssuer.Trim.IsEmpty or AJWKSUri.Trim.IsEmpty) then
+    (Result as TIAM4DJWKSProvider).SetJWKSUri(AIssuer, AJWKSUri);
+end;
+
+// The providers dropped, released by the caller after the gate
+class function TIAM4DSharedJWKSProviders.TakeItems: TArray<IIAM4DJWKSProvider>;
+begin
+  Result := FItems.Values.ToArray;
+  FItems.Clear;
 end;
 
 class procedure TIAM4DSharedJWKSProviders.Clear;
+var
+  LDropped: TArray<IIAM4DJWKSProvider>;
 begin
-  FLock.Acquire;
+  if not GGate.Enter then
+    Exit;
   try
-    FItems.Clear;
+    FLock.Acquire;
+    try
+      LDropped := TakeItems;
+    finally
+      FLock.Release;
+    end;
   finally
-    FLock.Release;
+    GGate.Leave;
   end;
 end;
 
 class function TIAM4DSharedJWKSProviders.Count: Integer;
 begin
-  FLock.Acquire;
+  if not GGate.Enter then
+    Exit(0);
   try
-    Result := FItems.Count;
+    FLock.Acquire;
+    try
+      Result := FItems.Count;
+    finally
+      FLock.Release;
+    end;
   finally
-    FLock.Release;
+    GGate.Leave;
   end;
 end;
 
 class function TIAM4DSharedJWKSProviders.GetEnabled: Boolean;
 begin
-  FLock.Acquire;
+  if not GGate.Enter then
+    Exit(False);
   try
-    Result := FEnabled;
+    FLock.Acquire;
+    try
+      Result := FEnabled;
+    finally
+      FLock.Release;
+    end;
   finally
-    FLock.Release;
+    GGate.Leave;
   end;
 end;
 
 class procedure TIAM4DSharedJWKSProviders.SetEnabled(const AValue: Boolean);
+var
+  LDropped: TArray<IIAM4DJWKSProvider>;
 begin
-  FLock.Acquire;
+  if not GGate.Enter then
+    Exit;
   try
-    FEnabled := AValue;
-    if not AValue then
-      FItems.Clear;
+    FLock.Acquire;
+    try
+      FEnabled := AValue;
+      if not AValue then
+        LDropped := TakeItems;
+    finally
+      FLock.Release;
+    end;
   finally
-    FLock.Release;
+    GGate.Leave;
   end;
 end;
 
@@ -1570,12 +1877,20 @@ initialization
   TIAM4DJWKSProvider.FInstanceLock := TCriticalSection.Create;
   TIAM4DJWKSProvider.FInstance := nil;
   TIAM4DSharedJWKSProviders.Initialize;
+  GGate.Open;
 
 finalization
   WaitForBackgroundRefreshes;
-  TIAM4DSharedJWKSProviders.Finalize;
-  TIAM4DJWKSProvider.ReleaseInstance;
-  FreeAndNil(TIAM4DJWKSProvider.FInstanceLock);
+  // A thread that comes later finds the gate closed; one that does not leave it keeps the objects
+  // and FInstance (the RTL then releases only the variable)
+  if GGate.Close then
+  begin
+    TIAM4DSharedJWKSProviders.Finalize;
+    TIAM4DJWKSProvider.FInstance := nil;
+    FreeAndNil(TIAM4DJWKSProvider.FInstanceLock);
+  end
+  else
+    TIAM4DUnitGate.Keep(TIAM4DJWKSProvider.FInstance);
 
 end.
 

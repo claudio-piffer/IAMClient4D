@@ -42,11 +42,12 @@ if errorlevel 1 (
 )
 pushd "%TEST_BIN%"
 for %%M in (middleware bundle) do (
+  rem wsl.exe returns -1 when it cannot start the test: "if errorlevel 1" alone would miss it
   wsl.exe -- ./IAM4DDMVCRuntimeTest indy 18765 %%M
-  if errorlevel 1 set TEST_FAILED=1
+  if errorlevel 1 (set TEST_FAILED=1) else if not errorlevel 0 set TEST_FAILED=1
   echo.
   wsl.exe -- ./IAM4DDMVCRuntimeTest webbroker 18766 %%M
-  if errorlevel 1 set TEST_FAILED=1
+  if errorlevel 1 (set TEST_FAILED=1) else if not errorlevel 0 set TEST_FAILED=1
   echo.
 )
 popd

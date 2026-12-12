@@ -40,6 +40,20 @@
 {.$DEFINE IAM4D_TAURUSTLS}
 
 {------------------------------------------------------------------------------
+  Test hooks (library tests only)
+
+  IAM4D_TEST_HOOKS compiles class variables that let a test force rare
+  failures: getrandom refused on Linux (TIAM4DCryptoUtils.TestRefuseGetRandom),
+  unit gates that do not close (TIAM4DUnitGate.TestCloseFails, KeptCount),
+  the request callback and read timeout of the Indy callback server
+  (TestOnRequest, TestReadTimeoutMs).
+
+  Defined only in the project options of the test projects that use them
+  (tests/Crypto, tests/KeycloakClient). Never define it here nor in an
+  application: it changes the behaviour of the library.
+------------------------------------------------------------------------------}
+
+{------------------------------------------------------------------------------
   Derived defines (DO NOT modify manually)
 
   These are automatically set based on IAM4D_TMS / IAM4D_TAURUSTLS:

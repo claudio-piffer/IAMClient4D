@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.UserManagement.Helpers.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -30,7 +30,6 @@ uses
   System.JSON,
   System.Generics.Collections,
   System.Generics.Defaults,
-  System.RegularExpressions,
   System.DateUtils,
   IAMClient4D.UserManagement.Core,
   IAMClient4D.UserManagement.Constants,
@@ -116,17 +115,18 @@ type
     function IsValid: Boolean; overload;
 
     /// <summary>
-    /// Validates user data and returns error message if invalid.
+    /// Validates user data and returns error message if invalid: the message of
+    /// TIAM4DUserManagementValidator for the username, then for the email when set.
     /// </summary>
     function IsValid(out AErrorMessage: string): Boolean; overload;
 
     /// <summary>
-    /// Validates email format using regex pattern.
+    /// True when Email is empty (optional) or TIAM4DUserManagementValidator.IsValidEmail accepts it.
     /// </summary>
     function HasValidEmail: Boolean;
 
     /// <summary>
-    /// Validates username format and length.
+    /// True when TIAM4DUserManagementValidator.IsValidUsername accepts Username.
     /// </summary>
     function HasValidUsername: Boolean;
 
@@ -669,9 +669,17 @@ type
     /// Useful for converting JSON arrays to strongly-typed arrays.
     /// </summary>
     class function MapArray<T>(const AArray: TJSONArray; AMapper: TFunc<TJSONValue, T>): TArray<T>;
+
+    /// <summary>
+    /// A string, number or boolean as text. False for nil, null, an object or an array.
+    /// </summary>
+    class function TryGetScalar(const AValue: TJSONValue; out AText: string): Boolean;
   end;
 
 implementation
+
+uses
+  IAMClient4D.UserManagement.Validation;
 
 { TIAM4DUserAttributeHelper }
 
@@ -805,16 +813,40 @@ begin
 end;
 
 class function TIAM4DUserHelper.FromJSON(const AJSON: TJSONObject): TIAM4DUser;
+
+  function TryScalar(const AValue: TJSONValue; out AText: string): Boolean;
+  begin
+    Result := TIAM4DJSONHelper.TryGetScalar(AValue, AText);
+  end;
+
+  function Str(const AName: string): string;
+  begin
+    if not TryScalar(AJSON.GetValue(AName), Result) then
+      Result := '';
+  end;
+
+  // TJSONBool: a parser with UseBool or a Clone gives TJSONBool, not TJSONTrue/TJSONFalse.
+  // AAbsent only when the member is missing: null or another type is False (never enabled by mistake)
+  function Bool(const AName: string; AAbsent: Boolean): Boolean;
+  var
+    LBool: TJSONValue;
+  begin
+    LBool := AJSON.GetValue(AName);
+    if not Assigned(LBool) then
+      Result := AAbsent
+    else
+      Result := (LBool is TJSONBool) and TJSONBool(LBool).AsBoolean;
+  end;
+
 var
   LValue: TJSONValue;
   LAttrsObj: TJSONObject;
   LAttrPair: TJSONPair;
-  LAttrArray: TJSONArray;
-  LAttrIndex: Integer;
+  LAttrItem: TJSONValue;
   LAttr: TIAM4DUserAttribute;
   LActionsArray: TJSONArray;
   LActionIndex: Integer;
-  LActionStr: string;
+  LActionStr, LText: string;
   LAttributes: TArray<TIAM4DUserAttribute>;
   LActions: TArray<TIAM4DRequiredAction>;
   LAction: TIAM4DRequiredAction;
@@ -822,39 +854,16 @@ var
 begin
   Result := Default(TIAM4DUser);
 
-  LValue := AJSON.GetValue('id');
-  if Assigned(LValue) and not (LValue is TJSONNull) then
-    Result.ID := LValue.Value
-  else
+  Result.ID := Str('id');
+  if Result.ID = '' then
     Result.ID := IAM4D_EMPTY_USER_ID;
-
-  LValue := AJSON.GetValue('username');
-  if Assigned(LValue) then
-    Result.Username := LValue.Value;
-
-  LValue := AJSON.GetValue('email');
-  if Assigned(LValue) and not (LValue is TJSONNull) then
-    Result.Email := LValue.Value;
-
-  LValue := AJSON.GetValue('firstName');
-  if Assigned(LValue) and not (LValue is TJSONNull) then
-    Result.FirstName := LValue.Value;
-
-  LValue := AJSON.GetValue('lastName');
-  if Assigned(LValue) and not (LValue is TJSONNull) then
-    Result.LastName := LValue.Value;
-
-  LValue := AJSON.GetValue('enabled');
-  if Assigned(LValue) then
-    Result.Enabled := (LValue is TJSONTrue)
-  else
-    Result.Enabled := True;
-
-  LValue := AJSON.GetValue('emailVerified');
-  if Assigned(LValue) then
-    Result.EmailVerified := (LValue is TJSONTrue)
-  else
-    Result.EmailVerified := False;
+  Result.Username := Str('username');
+  Result.Email := Str('email');
+  Result.FirstName := Str('firstName');
+  Result.LastName := Str('lastName');
+  // Absent: enabled, as Keycloak creates a user
+  Result.Enabled := Bool('enabled', True);
+  Result.EmailVerified := Bool('emailVerified', False);
 
   LValue := AJSON.GetValue('createdTimestamp');
   if Assigned(LValue) and (LValue is TJSONNumber) then
@@ -864,28 +873,25 @@ begin
   if Assigned(LValue) and (LValue is TJSONObject) then
   begin
     LAttrsObj := TJSONObject(LValue);
-    SetLength(LAttributes, LAttrsObj.Count);
+    LAttributes := nil;
 
-    for LAttrIndex := 0 to LAttrsObj.Count - 1 do
+    // Keycloak sends arrays of strings; a null (the attribute or one of its values) is no value
+    for LAttrPair in LAttrsObj do
     begin
-      LAttrPair := LAttrsObj.Pairs[LAttrIndex];
       LAttr.Name := LAttrPair.JsonString.Value;
-
+      LAttr.Values := nil;
       if LAttrPair.JsonValue is TJSONArray then
       begin
-        LAttrArray := TJSONArray(LAttrPair.JsonValue);
-        SetLength(LAttr.Values, LAttrArray.Count);
-
-        for LActionIndex := 0 to LAttrArray.Count - 1 do
-          LAttr.Values[LActionIndex] := LAttrArray.Items[LActionIndex].Value;
+        for LAttrItem in TJSONArray(LAttrPair.JsonValue) do
+          if TryScalar(LAttrItem, LText) then
+            LAttr.Values := LAttr.Values + [LText];
       end
+      else if TryScalar(LAttrPair.JsonValue, LText) then
+        LAttr.Values := [LText]
       else
-      begin
-        SetLength(LAttr.Values, 1);
-        LAttr.Values[0] := LAttrPair.JsonValue.Value;
-      end;
+        Continue;
 
-      LAttributes[LAttrIndex] := LAttr;
+      LAttributes := LAttributes + [LAttr];
     end;
     Result.AllAttributes := LAttributes;
   end;
@@ -900,7 +906,8 @@ begin
     // An action not in TIAM4DRequiredAction goes to OtherRequiredActions, never an exception
     for LActionIndex := 0 to LActionsArray.Count - 1 do
     begin
-      LActionStr := LActionsArray.Items[LActionIndex].Value;
+      if not TryScalar(LActionsArray.Items[LActionIndex], LActionStr) then
+        Continue;
       if TIAM4DRequiredAction.TryFromString(LActionStr, LAction) then
         LActions := LActions + [LAction]
       else
@@ -920,52 +927,19 @@ end;
 
 function TIAM4DUserHelper.IsValid(out AErrorMessage: string): Boolean;
 begin
-  Result := False;
-  AErrorMessage := '';
-
-  if Username = '' then
-  begin
-    AErrorMessage := 'Username is required';
-    Exit;
-  end;
-
-  if not HasValidUsername then
-  begin
-    AErrorMessage := Format('Username "%s" is invalid. Must be %d-%d characters and contain only letters, numbers, dots, hyphens, and underscores',
-      [Username, IAM4D_MIN_USERNAME_LENGTH, IAM4D_MAX_USERNAME_LENGTH]);
-    Exit;
-  end;
-
-  if Email <> '' then
-  begin
-    if not HasValidEmail then
-    begin
-      AErrorMessage := Format('Email "%s" is invalid', [Email]);
-      Exit;
-    end;
-  end;
-
-  Result := True;
+  // The email is optional: checked only when set
+  Result := TIAM4DUserManagementValidator.IsValidUsername(Username, AErrorMessage) and
+    ((Email = '') or TIAM4DUserManagementValidator.IsValidEmail(Email, AErrorMessage));
 end;
 
 function TIAM4DUserHelper.HasValidEmail: Boolean;
 begin
-  if Email = '' then
-    Exit(True);
-
-  if Length(Email) > IAM4D_MAX_EMAIL_LENGTH then
-    Exit(False);
-
-  Result := TRegEx.IsMatch(Email, IAM4D_EMAIL_REGEX_PATTERN, [roCompiled]);
+  Result := (Email = '') or TIAM4DUserManagementValidator.IsValidEmail(Email);
 end;
 
 function TIAM4DUserHelper.HasValidUsername: Boolean;
 begin
-  if (Length(Username) < IAM4D_MIN_USERNAME_LENGTH) or
-    (Length(Username) > IAM4D_MAX_USERNAME_LENGTH) then
-    Exit(False);
-
-  Result := TRegEx.IsMatch(Username, IAM4D_USERNAME_REGEX_PATTERN, [roCompiled]);
+  Result := TIAM4DUserManagementValidator.IsValidUsername(Username);
 end;
 
 function TIAM4DUserHelper.Clone: TIAM4DUser;
@@ -992,6 +966,9 @@ begin
     LActions := Copy(RequiredActions);
     Result.RequiredActions := LActions;
   end;
+
+  // Dynamic arrays are shared by the record copy: a copy of its own
+  Result.OtherRequiredActions := Copy(OtherRequiredActions);
 end;
 
 function TIAM4DUserHelper.WithEmail(const AEmail: string): TIAM4DUser;
@@ -1923,6 +1900,15 @@ begin
   SetLength(Result, AArray.Count);
   for I := 0 to AArray.Count - 1 do
     Result[I] := AMapper(AArray.Items[I]);
+end;
+
+// TJSONNull.Value is 'null', the Value of an object or an array is ''
+class function TIAM4DJSONHelper.TryGetScalar(const AValue: TJSONValue; out AText: string): Boolean;
+begin
+  AText := '';
+  Result := (AValue is TJSONString) or (AValue is TJSONNumber) or (AValue is TJSONBool);
+  if Result then
+    AText := AValue.Value;
 end;
 
 end.

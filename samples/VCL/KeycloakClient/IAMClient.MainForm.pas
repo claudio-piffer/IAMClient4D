@@ -14,6 +14,7 @@ uses
   Vcl.Dialogs,
   Vcl.StdCtrls,
   IAMClient4D.Core,
+  IAMClient4D.User,
   IAMClient4D.UserManagement.Core,
   IAMClient4D.IdentityProvider.Core,
   IAMClient4D.Config.Builder,
@@ -256,6 +257,28 @@ uses
   IAMClient4D.Common.Security,
   IAMClient4D.Security.JWT.JWKS;
 
+const
+  // Self-signed Keycloak certificate: refused. True only for the HTTPS gateway of Docker/
+  // (start.cmd tls, https://localhost:24443/auth), never in production: any certificate within
+  // its dates is then accepted, host name and chain unchecked, so only pinned keys protect it.
+  ACCEPT_SELF_SIGNED_CERTIFICATE = False;
+
+function SSLValidationMode: TIAM4DSSLValidationMode;
+begin
+  if ACCEPT_SELF_SIGNED_CERTIFICATE then
+    Result := svmAllowSelfSigned
+  else
+    Result := svmStrict;
+end;
+
+function WithSSLValidation(const ABuilder: IIAM4DClientConfigBuilder): IIAM4DClientConfigBuilder;
+begin
+  if ACCEPT_SELF_SIGNED_CERTIFICATE then
+    Result := ABuilder.WithAllowSelfSignedSSL
+  else
+    Result := ABuilder.WithStrictSSL;
+end;
+
 procedure TMainForm.FormDestroy(Sender: TObject);
 begin
   FUserManagerSamples.Free;
@@ -451,9 +474,40 @@ begin
   end;
 end;
 
+// The user of the session: the standard claims it has, then the custom ones (attributes)
+procedure AddUserLines(ALines: TStrings; const AUser: IIAM4DUser);
+const
+  CSources: array[TIAM4DUserSource] of string = ('ID token', 'UserInfo', 'access token');
+
+  procedure Add(const ALabel: string; const AValue: TIAM4DOptional<string>);
+  begin
+    if AValue.HasValue then
+      ALines.Add(ALabel + ': ' + AValue.Value);
+  end;
+
+var
+  LName: string;
+begin
+  ALines.Add('=== User (' + CSources[AUser.Source] + ') ===');
+  ALines.Add('Sub: ' + AUser.Sub);
+  Add('Username', AUser.Username);
+  Add('Name', AUser.FullName);
+  Add('Email', AUser.Email);
+  if AUser.EmailVerified.HasValue then
+    ALines.Add('Email verified: ' + BoolToStr(AUser.EmailVerified.Value, True));
+  Add('Locale', AUser.Locale);
+  Add('Phone', AUser.PhoneNumber);
+  if Length(AUser.Roles) > 0 then
+    ALines.Add('Roles: ' + string.Join(' ', AUser.Roles));
+  for LName in AUser.AttributeNames do
+    ALines.Add('Attribute ' + LName + ': ' + AUser.Attributes[LName]);
+  ALines.Add('');
+end;
+
 procedure TMainForm.ShowSession(const AAccessToken: string);
 var
   LClaims: TIAM4DIDTokenClaims;
+  LUser: IIAM4DUser;
 
   function OrNone(const AValue: string): string;
   begin
@@ -466,11 +520,14 @@ var
 begin
   // Claims of the id_token validated at the login; scopes of the token response
   LClaims := FKeycloakClientPKCE.GetIDTokenClaims;
+  // Loaded by the login (UserInfo merged over the ID token): no network here
+  LUser := FKeycloakClientPKCE.GetUser;
   PKCEMemo.Lines.BeginUpdate;
   try
     PKCEMemo.Lines.Clear;
+    if Assigned(LUser) then
+      AddUserLines(PKCEMemo.Lines, LUser);
     PKCEMemo.Lines.Add('=== Session (id_token claims) ===');
-    PKCEMemo.Lines.Add('User: ' + OrNone(LClaims.PreferredUsername));
     PKCEMemo.Lines.Add('acr (level reached): ' + OrNone(LClaims.Acr));
     PKCEMemo.Lines.Add('amr (methods): ' + OrNone(string.Join(' ', LClaims.Amr)));
     PKCEMemo.Lines.Add('sid (Keycloak session): ' + OrNone(LClaims.SessionID));
@@ -675,9 +732,8 @@ procedure TMainForm.LoginActionExecute(Sender: TObject);
 begin
   FPending.BeginOperation;
   try
-    TIAM4DClientConfigBuilder.New
-      .ForAuthorizationCode(PKCEBaseURLEdit.Text, PKCERealmEdit.Text, PKCEClientEdit.Text)
-      .WithAllowSelfSignedSSL
+    WithSSLValidation(TIAM4DClientConfigBuilder.New
+      .ForAuthorizationCode(PKCEBaseURLEdit.Text, PKCERealmEdit.Text, PKCEClientEdit.Text))
       .BuildAsync
       .OnSuccess(
       procedure(const AClient: IIAM4DClient)
@@ -726,9 +782,8 @@ begin
   Screen.Cursor := crHourGlass;
   FPending.BeginOperation;
   try
-    TIAM4DClientConfigBuilder.New
-      .ForClientCredentials(CCBaseURLEdit.Text, CCRealmEdit.Text, CCClientEdit.Text, CCClientSecretEdit.Text)
-      .WithAllowSelfSignedSSL
+    WithSSLValidation(TIAM4DClientConfigBuilder.New
+      .ForClientCredentials(CCBaseURLEdit.Text, CCRealmEdit.Text, CCClientEdit.Text, CCClientSecretEdit.Text))
       .BuildAsync
       .OnSuccess(
       procedure(const AClient: IIAM4DClient)
@@ -821,18 +876,13 @@ procedure TMainForm.UserInfoActionExecute(Sender: TObject);
 begin
   PKCEMemo.Lines.Clear;
   FPending.BeginOperation;
-  FKeycloakClientPKCE.GetUserInfoAsync
-    .OnSuccess(procedure(const AUserInfo: TIAM4DUserInfo)
+  // Reloads the user from the identity provider (e.g. after a change of the profile)
+  FKeycloakClientPKCE.LoadUserAsync
+    .OnSuccess(procedure(const AUser: IIAM4DUser)
     begin
-      PKCEMemo.Lines.Add('=== User Info ===');
-      PKCEMemo.Lines.Add('Sub: ' + AUserInfo.Sub);
-      PKCEMemo.Lines.Add('Preferred Username: ' + AUserInfo.PreferredUsername);
-      PKCEMemo.Lines.Add('Name: ' + AUserInfo.Name);
-      PKCEMemo.Lines.Add('Email: ' + AUserInfo.Email);
-      PKCEMemo.Lines.Add('Email Verified: ' + BoolToStr(AUserInfo.EmailVerified, True));
-      PKCEMemo.Lines.Add('');
-      PKCEMemo.Lines.Add('=== Raw JSON ===');
-      PKCEMemo.Lines.Add(AUserInfo.RawJSON);
+      AddUserLines(PKCEMemo.Lines, AUser);
+      PKCEMemo.Lines.Add('=== Claims of the source ===');
+      PKCEMemo.Lines.Add(AUser.ClaimsJSON);
     end)
     .OnError(procedure(const E: Exception)
     begin
@@ -862,7 +912,7 @@ begin
   LJWTValidator := TIAM4DJWTValidator.Create(
     FKeycloakClientPKCE.Issuer,
     Trim(AUDEdit.Text),
-    svmAllowSelfSigned);
+    SSLValidationMode);
 
   if Trim(AUDEdit.Text) = EmptyStr then
     (LJWTValidator as IIAM4DJWTValidatorConfigurable).AudienceValidationEnabled := False;
@@ -985,7 +1035,7 @@ var
   LClaims: TJSONObject;
 begin
   // api-server: the audience the realm of Docker/ gives to the tokens of iam4d-sample-service
-  LJWTValidator := TIAM4DJWTValidator.Create(FKeycloakClientCredential.Issuer, 'api-server', svmAllowSelfSigned);
+  LJWTValidator := TIAM4DJWTValidator.Create(FKeycloakClientCredential.Issuer, 'api-server', SSLValidationMode);
   if LJWTValidator.ValidateToken(FKeycloakClientCredential.GetAccessToken, LClaims) then
   begin
     try

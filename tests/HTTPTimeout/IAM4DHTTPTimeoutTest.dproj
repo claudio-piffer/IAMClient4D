@@ -48,7 +48,7 @@
         <DCC_F>false</DCC_F>
         <DCC_K>false</DCC_K>
         <DCC_Namespace>System;Xml;Data;Datasnap;Web;Soap;$(DCC_Namespace)</DCC_Namespace>
-        <DCC_UnitSearchPath>..\..\src;..\..\src\Lib\DelphiCSPRNG\src;..\..\src\Lib\LockBox3\ciphers;..\..\src\Lib\LockBox3\cryptography;..\..\src\Lib\LockBox3\hashes;..\..\src\Lib\LockBox3\library surface;..\..\src\Lib\LockBox3\RSA;..\..\src\Lib\LockBox3\utilities;$(DCC_UnitSearchPath)</DCC_UnitSearchPath>
+        <DCC_UnitSearchPath>..\..\src;..\..\src\Lib\LockBox3\ciphers;..\..\src\Lib\LockBox3\cryptography;..\..\src\Lib\LockBox3\hashes;..\..\src\Lib\LockBox3\library surface;..\..\src\Lib\LockBox3\RSA;..\..\src\Lib\LockBox3\utilities;$(DCC_UnitSearchPath)</DCC_UnitSearchPath>
         <UsingDelphiRTL>true</UsingDelphiRTL>
         <SanitizedProjectName>IAM4DHTTPTimeoutTest</SanitizedProjectName>
         <VerInfo_Locale>1040</VerInfo_Locale>

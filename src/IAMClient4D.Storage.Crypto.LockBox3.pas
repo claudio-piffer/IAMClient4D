@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Storage.Crypto.LockBox3.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -57,9 +57,9 @@ type
   /// - Kmac = HMAC-SHA256(Key32, 'mac')
   /// </para>
   /// <para>
-  /// <b>Frame format:</b> [IV seed 8 bytes][Ciphertext][HMAC Tag 32 bytes]; the ciphertext
-  /// is as long as the plaintext (LockBox3 ciphertext stealing), an empty plaintext gives the tag only.
-  /// IV = seed || 8 zero bytes, seed from the CSPRNG.
+  /// <b>Frame format:</b> [IV 16 bytes][Ciphertext][HMAC Tag 32 bytes]: standard AES-256-CBC,
+  /// IV from the CSPRNG, plaintext padded with PKCS#7 (1 to 16 bytes); an empty plaintext gives
+  /// one block. The frame lives in memory only: no format of earlier versions is read.
   /// </para>
   /// <para>
   /// <b>HMAC calculation:</b> HMAC-SHA256(Kmac, AAD || CipherWithIV || Length(AAD))
@@ -76,8 +76,8 @@ type
   TIAM4DLockBox3StorageCryptoProvider = class(TInterfacedObject, IIAM4DStorageCryptoProvider)
   private const
     HMAC_TAG_SIZE = 32;  // HMAC-SHA256 output size
-    // Tag only (empty plaintext); the tag is checked before decrypting
-    MIN_CIPHERTEXT_SIZE = HMAC_TAG_SIZE;
+    // IV and one block (empty plaintext) and the tag; the tag is checked before decrypting
+    MIN_CIPHERTEXT_SIZE = 2 * TLB_AES256CBC.BLOCK_SIZE + HMAC_TAG_SIZE;
   private
     FKEnc: TBytes;
     FKMac: TBytes;
@@ -195,8 +195,7 @@ begin
     LTag := BuildTag(LCipherWithIV, AAAD);
 
     SetLength(Result, Length(LCipherWithIV) + HMAC_TAG_SIZE);
-    if Length(LCipherWithIV) > 0 then
-      Move(LCipherWithIV[0], Result[0], Length(LCipherWithIV));
+    Move(LCipherWithIV[0], Result[0], Length(LCipherWithIV));
     Move(LTag[0], Result[Length(LCipherWithIV)], HMAC_TAG_SIZE);
   except
     on E: Exception do
@@ -214,6 +213,8 @@ begin
     raise EIAM4DStorageDecryptionException.Create(GetProviderName, 'Ciphertext too short');
 
   LCipherLen := Length(ACiphertext) - HMAC_TAG_SIZE;
+  if LCipherLen mod TLB_AES256CBC.BLOCK_SIZE <> 0 then
+    raise EIAM4DStorageDecryptionException.Create(GetProviderName, 'Ciphertext not a whole number of blocks');
   SetLength(LCipherWithIV, LCipherLen);
   Move(ACiphertext[0], LCipherWithIV[0], LCipherLen);
 

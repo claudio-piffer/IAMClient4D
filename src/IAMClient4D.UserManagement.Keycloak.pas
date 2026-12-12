@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.UserManagement.Keycloak.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -220,6 +220,7 @@ type
     function GetUserSessions(const AUserID: string): TArray<TIAM4DUserSession>;
     function GetUserSessionCount(const AUserID: string): Integer;
     procedure RevokeUserSession(const AUserID: string; const ASessionID: string);
+    procedure RevokeUserConsent(const AUserID: string; const AClientID: string);
     function GetUserFederatedIdentities(const AUserID: string): TArray<TIAM4DFederatedIdentity>;
     function IsUserFederated(const AUserID: string): Boolean;
     procedure LinkFederatedIdentity(const AUserID: string; const AFederatedIdentity: TIAM4DFederatedIdentity);
@@ -292,6 +293,15 @@ function ClientNotFound(const AClientID: string): EIAM4DHTTPNotFoundException;
 begin
   Result := EIAM4DHTTPNotFoundException.CreateFromResponse(IAM4D_HTTP_STATUS_NOT_FOUND, '',
     Format('Client "%s" not found', [AClientID]));
+end;
+
+// The user of a lookup response (an array of at most one user): an item that is not an object is an
+// invalid response, not an EInvalidCast
+function FirstUserObject(const AUsers: TJSONArray): TJSONObject;
+begin
+  if not (AUsers.Items[0] is TJSONObject) then
+    raise EIAM4DJSONParseException.Create('Invalid users array response: the user is not a JSON object');
+  Result := TJSONObject(AUsers.Items[0]);
 end;
 
 { JSON Mapping }
@@ -389,7 +399,9 @@ begin
     try
       for var LIndex := 0 to LActionsArray.Count - 1 do
       begin
-        LActionStr := LActionsArray.Items[LIndex].Value;
+        // A null is no action, never the text 'null'
+        if not TIAM4DJSONHelper.TryGetScalar(LActionsArray.Items[LIndex], LActionStr) then
+          Continue;
         if TIAM4DRequiredAction.TryFromString(LActionStr, LAction) then
           LActionsList.Add(LAction)
         else
@@ -452,9 +464,9 @@ function TIAM4DKeycloakUserManager.ParseAttributesFromJSON(
 var
   LAttributesJSON: TJSONObject;
   LPair: TJSONPair;
-  LArray: TJSONArray;
-  LValues: TArray<string>;
-  LAttrCount: Integer;
+  LItem: TJSONValue;
+  LAttr: TIAM4DUserAttribute;
+  LText: string;
   LValue: TJSONValue;
 begin
   Result := nil;
@@ -467,27 +479,24 @@ begin
 
   LAttributesJSON := LValue as TJSONObject;
 
-  LAttrCount := 0;
+  // Same rule as TIAM4DUserHelper.FromJSON: Keycloak sends arrays of strings; a scalar is one value,
+  // a null (the attribute or one of its values) is no value
   for LPair in LAttributesJSON do
   begin
+    LAttr.Name := LPair.JsonString.Value;
+    LAttr.Values := nil;
     if LPair.JsonValue is TJSONArray then
     begin
-      LArray := TJSONArray(LPair.JsonValue);
+      for LItem in TJSONArray(LPair.JsonValue) do
+        if TIAM4DJSONHelper.TryGetScalar(LItem, LText) then
+          LAttr.Values := LAttr.Values + [LText];
+    end
+    else if TIAM4DJSONHelper.TryGetScalar(LPair.JsonValue, LText) then
+      LAttr.Values := [LText]
+    else
+      Continue;
 
-      LValues := TIAM4DJSONHelper.MapArray<string>(LArray,
-        function(AValue: TJSONValue): string
-        begin
-          if AValue is TJSONString then
-            Result := AValue.Value
-          else
-            Result := AValue.ToString;
-        end);
-
-      SetLength(Result, LAttrCount + 1);
-      Result[LAttrCount].Name := LPair.JsonString.Value;
-      Result[LAttrCount].Values := LValues;
-      Inc(LAttrCount);
-    end;
+    Result := Result + [LAttr];
   end;
 end;
 
@@ -538,7 +547,7 @@ begin
   for LSegment in LPath.Substring(1).Split(['/']) do
     LURL := LURL + '/' + EncodePathSegment(LSegment);
 
-  LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+  LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
   if LResponse.StatusCode = IAM4D_HTTP_STATUS_NOT_FOUND then
     Exit(False);
   EnsureResponseSuccess(LResponse, 'Get group by path');
@@ -586,7 +595,9 @@ begin
   // The children endpoint returns 10 groups unless max is set
   LFirst := 0;
   repeat
-    LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet,
+    // GetGroups walks the whole tree, one request per page of children: as GetClients
+    RenewAuthorization(AHTTPClient);
+    LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet,
       Format('%s/%s/children?first=%d&max=%d', [GetGroupsURL, EncodePathSegment(AGroupID), LFirst, IAM4D_DEFAULT_PAGE_SIZE]));
     EnsureResponseSuccess(LResponse, 'Get child groups');
 
@@ -664,7 +675,7 @@ begin
       LResponse: IHTTPResponse;
       LJSONValue: TJSONValue;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, GetUserURL(AUserID));
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, GetUserURL(AUserID));
       EnsureResponseSuccess(LResponse, 'Get user');
 
       LJSONValue := TIAM4DJSONUtils.SafeParseJSONObject(LResponse.ContentAsString, 'user response');
@@ -690,7 +701,7 @@ begin
       LResponse: IHTTPResponse;
       LJSONArray: TJSONArray;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
       EnsureResponseSuccess(LResponse, 'Get user by username', LURL, IAM4D_HTTP_METHOD_GET);
 
       LJSONArray := TIAM4DJSONUtils.SafeParseJSONArray(LResponse.ContentAsString, 'users array response');
@@ -698,7 +709,7 @@ begin
         if LJSONArray.Count = 0 then
           raise EIAM4DUserNotFoundException.Create(AUsername)
         else
-          Result := JSONToUser(LJSONArray.Items[0] as TJSONObject);
+          Result := JSONToUser(FirstUserObject(LJSONArray));
       finally
         LJSONArray.Free;
       end;
@@ -724,7 +735,7 @@ begin
       LResponse: IHTTPResponse;
       LJSONArray: TJSONArray;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
       EnsureResponseSuccess(LResponse, 'Try get user by username', LURL, IAM4D_HTTP_METHOD_GET);
 
       LJSONArray := TIAM4DJSONUtils.SafeParseJSONArray(LResponse.ContentAsString, 'users array response');
@@ -732,7 +743,7 @@ begin
         if LJSONArray.Count > 0 then
         begin
           LFound := True;
-          LUser := JSONToUser(LJSONArray.Items[0] as TJSONObject);
+          LUser := JSONToUser(FirstUserObject(LJSONArray));
         end;
       finally
         LJSONArray.Free;
@@ -834,7 +845,7 @@ begin
     var
       LResponse: IHTTPResponse;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodDelete, GetUserURL(AUserID));
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodDelete, GetUserURL(AUserID));
       EnsureResponseSuccess(LResponse, 'Delete user');
     end);
 end;
@@ -872,12 +883,14 @@ begin
         LResults[LIdx].ID := '';
         LResults[LIdx].ErrorMessage := '';
 
-        LUserJSON := UserToJSON(AUsers[LIdx], True);
+        // Everything of the item inside its try: an error ends the item, not the batch
+        LUserJSON := nil;
         try
           try
             // Same rules as SetPasswords: a refused password is the error of its item
             if not AUsers[LIdx].TemporaryPassword.IsEmpty then
               TIAM4DUserManagementValidator.ValidatePassword(AUsers[LIdx].TemporaryPassword);
+            LUserJSON := UserToJSON(AUsers[LIdx], True);
             RenewAuthorization(AHTTPClient);
             LUserID := ExecuteJSONRequestWithLocation(
               AHTTPClient,
@@ -894,7 +907,7 @@ begin
             end;
           end;
         finally
-          LUserJSON.Free;
+          FreeAndNil(LUserJSON);
         end;
       end;
     end);
@@ -938,7 +951,7 @@ begin
 
         try
           RenewAuthorization(AHTTPClient);
-          LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodDelete, GetUserURL(LUserID));
+          LResponse := AdminExecute(AHTTPClient, sHTTPMethodDelete, GetUserURL(LUserID));
           EnsureResponseSuccess(LResponse, Format('Delete user %d/%d', [LIdx + 1, Length(AUserIDs)]));
           LResults[LIdx].Success := True;
         except
@@ -993,7 +1006,7 @@ begin
         LJSONArray: TJSONArray;
         LUsersList: TList<TIAM4DUser>;
       begin
-        LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+        LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
         EnsureResponseSuccess(LResponse, 'Search users');
 
         LJSONArray := TIAM4DJSONUtils.SafeParseJSONArray(LResponse.ContentAsString, 'users array response');
@@ -1024,7 +1037,7 @@ begin
       LResponse: IHTTPResponse;
       LCountText: string;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, GetUsersURL + '/count');
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, GetUsersURL + '/count');
       EnsureResponseSuccess(LResponse, 'Get users count');
       LCountText := LResponse.ContentAsString.Trim;
       if not TryStrToInt(LCountText, Result) then
@@ -1157,7 +1170,7 @@ begin
     begin
       LContent := TStringStream.Create('', TEncoding.UTF8);
       try
-        LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodPut,
+        LResponse := AdminExecute(AHTTPClient, sHTTPMethodPut,
           GetUserURL(AUserID) + '/send-verify-email', LContent);
         EnsureResponseSuccess(LResponse, 'Send verify email');
       finally
@@ -1175,7 +1188,7 @@ begin
       LJSONArray: TJSONArray;
       LRolesList: TList<TIAM4DRole>;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, GetRealmRolesURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, GetRealmRolesURL);
       EnsureResponseSuccess(LResponse, 'Get realm roles');
 
       LJSONArray := TIAM4DJSONUtils.SafeParseJSONArray(LResponse.ContentAsString, 'roles array response');
@@ -1204,7 +1217,7 @@ begin
       LJSONArray: TJSONArray;
       LRolesList: TList<TIAM4DRole>;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet,
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet,
         GetUserURL(AUserID) + '/role-mappings/realm');
       EnsureResponseSuccess(LResponse, 'Get user roles');
 
@@ -1363,7 +1376,7 @@ begin
       if LClientUUID.IsEmpty then
         raise ClientNotFound(AClientID);
 
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet,
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet,
         GetAdminURL + '/clients/' + EncodePathSegment(LClientUUID) + '/roles/' + EncodePathSegment(ARoleName));
       if LResponse.StatusCode = IAM4D_HTTP_STATUS_NOT_FOUND then
         raise EIAM4DRoleNotFoundException.Create(ARoleName, AClientID);
@@ -1418,7 +1431,7 @@ begin
       LJSONArray: TJSONArray;
       LGroupsList: TList<TIAM4DGroup>;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, GetGroupsURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, GetGroupsURL);
       EnsureResponseSuccess(LResponse, 'Get groups');
 
       LJSONArray := TIAM4DJSONUtils.SafeParseJSONArray(LResponse.ContentAsString, 'groups array response');
@@ -1445,7 +1458,7 @@ begin
       LJSONArray: TJSONArray;
       LGroupsList: TList<TIAM4DGroup>;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, GetUserURL(AUserID) + '/groups');
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, GetUserURL(AUserID) + '/groups');
       EnsureResponseSuccess(LResponse, 'Get user groups');
 
       LJSONArray := TIAM4DJSONUtils.SafeParseJSONArray(LResponse.ContentAsString, 'groups array response');
@@ -1475,7 +1488,7 @@ var
 begin
   LContent := TStringStream.Create('', TEncoding.UTF8);
   try
-    LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodPut,
+    LResponse := AdminExecute(AHTTPClient, sHTTPMethodPut,
       GetUserURL(AUserID) + '/groups/' + EncodePathSegment(AGroupID), LContent);
     EnsureResponseSuccess(LResponse, 'Add user to group');
   finally
@@ -1490,7 +1503,7 @@ procedure TIAM4DKeycloakUserManager.RemoveUserFromGroup(
 var
   LResponse: IHTTPResponse;
 begin
-  LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodDelete,
+  LResponse := AdminExecute(AHTTPClient, sHTTPMethodDelete,
     GetUserURL(AUserID) + '/groups/' + EncodePathSegment(AGroupID));
   EnsureResponseSuccess(LResponse, 'Remove user from group');
 end;
@@ -1505,7 +1518,7 @@ begin
     begin
       LContent := TStringStream.Create('', TEncoding.UTF8);
       try
-        LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodPost,
+        LResponse := AdminExecute(AHTTPClient, sHTTPMethodPost,
           GetUserURL(AUserID) + '/logout', LContent);
         EnsureResponseSuccess(LResponse, 'Logout user');
       finally
@@ -1524,7 +1537,7 @@ begin
       LJSONArray: TJSONArray;
       LIdentitiesList: TList<TIAM4DFederatedIdentity>;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet,
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet,
         GetUserURL(AUserID) + '/federated-identity');
       EnsureResponseSuccess(LResponse, 'Get user federated identities');
 
@@ -1553,7 +1566,7 @@ begin
       LResponse: IHTTPResponse;
       LJSONArray: TJSONArray;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet,
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet,
         GetUserURL(AUserID) + '/federated-identity');
       EnsureResponseSuccess(LResponse, 'Check if user is federated');
 
@@ -1606,7 +1619,7 @@ begin
       LURL: string;
     begin
       LURL := GetUserURL(AUserID) + '/federated-identity/' + EncodePathSegment(AIdentityProvider);
-      EnsureResponseSuccess(TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodDelete, LURL),
+      EnsureResponseSuccess(AdminExecute(AHTTPClient, sHTTPMethodDelete, LURL),
         Format('Unlink user from identity provider "%s"', [AIdentityProvider]), LURL, IAM4D_HTTP_METHOD_DELETE);
     end);
 end;
@@ -1621,7 +1634,7 @@ begin
       LResponse: IHTTPResponse;
       LJSONValue: TJSONValue;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, GetUserURL(AUserID));
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, GetUserURL(AUserID));
       EnsureResponseSuccess(LResponse, 'Get user required actions');
 
       LJSONValue := TIAM4DJSONUtils.SafeParseJSONObject(LResponse.ContentAsString, 'user response');
@@ -1675,7 +1688,7 @@ begin
       LActionsArray: TJSONArray;
       LUpdateJSON: TJSONObject;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, GetUserURL(AUserID));
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, GetUserURL(AUserID));
       EnsureResponseSuccess(LResponse, 'Get user for removing required actions');
 
       LJSONValue := TIAM4DJSONUtils.SafeParseJSONObject(LResponse.ContentAsString, 'user response');
@@ -1739,7 +1752,7 @@ begin
       LResponse: IHTTPResponse;
       LJSONArray: TJSONArray;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
       EnsureResponseSuccess(LResponse, 'Get user by email');
 
       LJSONArray := TIAM4DJSONUtils.SafeParseJSONArray(LResponse.ContentAsString, 'users array response');
@@ -1749,7 +1762,7 @@ begin
         // Realm with duplicateEmailsAllowed: the email does not identify one user
         if LJSONArray.Count > 1 then
           RaiseAmbiguousEmail(AEmail, LJSONArray.Count);
-        Result := JSONToUser(LJSONArray.Items[0] as TJSONObject);
+        Result := JSONToUser(FirstUserObject(LJSONArray));
       finally
         LJSONArray.Free;
       end;
@@ -1774,7 +1787,7 @@ begin
       LResponse: IHTTPResponse;
       LJSONArray: TJSONArray;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
       EnsureResponseSuccess(LResponse, 'Try get user by email');
 
       LJSONArray := TIAM4DJSONUtils.SafeParseJSONArray(LResponse.ContentAsString, 'users array response');
@@ -1785,7 +1798,7 @@ begin
         if LJSONArray.Count = 1 then
         begin
           LResult.Found := True;
-          LResult.User := JSONToUser(LJSONArray.Items[0] as TJSONObject);
+          LResult.User := JSONToUser(FirstUserObject(LJSONArray));
         end;
       finally
         LJSONArray.Free;
@@ -1836,7 +1849,7 @@ begin
 
           try
             RenewAuthorization(AHTTPClient);
-            LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, GetUserURL(LUserID));
+            LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, GetUserURL(LUserID));
 
             if LResponse.StatusCode = IAM4D_HTTP_STATUS_OK then
             begin
@@ -1884,7 +1897,7 @@ begin
       LResponse: IHTTPResponse;
       LJSON: TJSONObject;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
       // No brute force record: not locked. Any other error (403, 5xx) is not an answer
       if LResponse.StatusCode = IAM4D_HTTP_STATUS_NOT_FOUND then
         Exit(False);
@@ -1910,7 +1923,7 @@ begin
     var
       LResponse: IHTTPResponse;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodDelete, LURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodDelete, LURL);
       EnsureResponseSuccess(LResponse, 'Unlock user');
     end);
 end;
@@ -1955,7 +1968,7 @@ begin
       LJSONArray: TJSONArray;
       LSessionsList: TList<TIAM4DUserSession>;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
       EnsureResponseSuccess(LResponse, 'Get user sessions');
 
       LJSONArray := TIAM4DJSONUtils.SafeParseJSONArray(LResponse.ContentAsString, 'sessions array response');
@@ -1987,7 +2000,7 @@ begin
       LResponse: IHTTPResponse;
       LJSONArray: TJSONArray;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
       EnsureResponseSuccess(LResponse, 'Get user session count');
 
       LJSONArray := TIAM4DJSONUtils.SafeParseJSONArray(LResponse.ContentAsString, 'sessions array response');
@@ -2027,8 +2040,29 @@ begin
     var
       LResponse: IHTTPResponse;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodDelete, LURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodDelete, LURL);
       EnsureResponseSuccess(LResponse, 'Revoke user session');
+    end);
+end;
+
+procedure TIAM4DKeycloakUserManager.RevokeUserConsent(const AUserID: string; const AClientID: string);
+var
+  LURL: string;
+begin
+  TIAM4DUserManagementValidator.ValidateUserID(AUserID);
+  TIAM4DUserManagementValidator.ValidateClientID(AClientID);
+
+  // Keycloak takes the clientId here, not the internal id; it also ends the offline sessions of
+  // that client (404 when there is neither a consent nor an offline token)
+  LURL := GetUserURL(AUserID) + '/consents/' + EncodePathSegment(AClientID);
+
+  ExecuteWithAuthVoid(
+    procedure(AHTTPClient: THTTPClient)
+    var
+      LResponse: IHTTPResponse;
+    begin
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodDelete, LURL);
+      EnsureResponseSuccess(LResponse, 'Revoke user consent');
     end);
 end;
 
@@ -2079,7 +2113,7 @@ begin
       LResponse: IHTTPResponse;
       LJSONValue: TJSONValue;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
 
       if LResponse.StatusCode = IAM4D_HTTP_STATUS_NOT_FOUND then
         raise EIAM4DRoleNotFoundException.Create(ARoleName);
@@ -2112,7 +2146,7 @@ begin
       LResponse: IHTTPResponse;
       LJSONValue: TJSONValue;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
 
       if LResponse.StatusCode = IAM4D_HTTP_STATUS_NOT_FOUND then
       begin
@@ -2146,7 +2180,7 @@ begin
       LJSONArray: TJSONArray;
       LRoleName: string;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet,
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet,
         GetUserURL(AUserID) + '/role-mappings/realm');
       EnsureResponseSuccess(LResponse, 'Get user roles for HasRole check');
 
@@ -2188,7 +2222,7 @@ begin
       LJSONArray: TJSONArray;
       LUsersList: TList<TIAM4DUser>;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
       EnsureResponseSuccess(LResponse, 'Get users with role');
 
       LJSONArray := TIAM4DJSONUtils.SafeParseJSONArray(LResponse.ContentAsString, 'users array response');
@@ -2252,7 +2286,7 @@ begin
       LJSONArray: TJSONArray;
       LPath: string;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, GetUserURL(AUserID) + '/groups');
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, GetUserURL(AUserID) + '/groups');
       EnsureResponseSuccess(LResponse, 'Get user groups for membership check');
 
       LJSONArray := TIAM4DJSONUtils.SafeParseJSONArray(LResponse.ContentAsString, 'groups array response');
@@ -2289,7 +2323,7 @@ begin
   LURL := GetGroupsURL + '/' + EncodePathSegment(AGroupID) + '/members';
   LURL := LURL + '?first=' + AFirstResult.ToString + '&max=' + AMaxResults.ToString;
 
-  LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+  LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
   EnsureResponseSuccess(LResponse, 'Get users in group');
 
   LJSONArray := TIAM4DJSONUtils.SafeParseJSONArray(LResponse.ContentAsString, 'users array response');
@@ -2319,7 +2353,7 @@ begin
 
   LURL := GetAdminURL + '/clients/' + EncodePathSegment(AContainerID) + '/roles';
 
-  LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+  LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
   EnsureResponseSuccess(LResponse, 'Get client roles');
 
   LJSONArray := TIAM4DJSONUtils.SafeParseJSONArray(LResponse.ContentAsString, 'client roles array response');
@@ -2351,7 +2385,7 @@ begin
 
   LURL := GetUserURL(AUserID) + '/role-mappings/clients/' + EncodePathSegment(AContainerID);
 
-  LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+  LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
   EnsureResponseSuccess(LResponse, 'Get user client roles');
 
   LJSONArray := TIAM4DJSONUtils.SafeParseJSONArray(LResponse.ContentAsString, 'user client roles array response');
@@ -2500,7 +2534,7 @@ begin
 
   LURL := GetAdminURL + '/clients?clientId=' + TNetEncoding.URL.Encode(AClientID);
 
-  LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+  LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
   EnsureResponseSuccess(LResponse, 'Get client by clientId');
 
   LJSONArray := TIAM4DJSONUtils.SafeParseJSONArray(LResponse.ContentAsString, 'clients array response');
@@ -2717,7 +2751,7 @@ begin
       LClient: TIAM4DRealmClient;
       LRoles: TArray<TIAM4DRole>;
     begin
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
       EnsureResponseSuccess(LResponse, 'Get clients');
 
       LJSONArray := TIAM4DJSONUtils.SafeParseJSONArray(LResponse.ContentAsString, 'clients array response');
@@ -2729,6 +2763,8 @@ begin
             if LJSONArray.Items[LIdx] is TJSONObject then
             begin
               LClient := JSONToRealmClient(LJSONArray.Items[LIdx] as TJSONObject);
+              // One request per client: a realm with many clients outlives the token it started with
+              RenewAuthorization(AHTTPClient);
               LRoles := GetClientRoles(AHTTPClient, LClient.ID, LClient.ClientID);
               LClient.Roles := LRoles;
 
@@ -2765,7 +2801,7 @@ begin
         raise ClientNotFound(AClientID);
 
       LURL := GetAdminURL + '/clients/' + EncodePathSegment(LClientUUID);
-      LResponse := TIAM4DHTTPClientFactory.Execute(AHTTPClient, sHTTPMethodGet, LURL);
+      LResponse := AdminExecute(AHTTPClient, sHTTPMethodGet, LURL);
       EnsureResponseSuccess(LResponse, 'Get client details');
 
       LJSONValue := TIAM4DJSONUtils.SafeParseJSONObject(LResponse.ContentAsString, 'client response');

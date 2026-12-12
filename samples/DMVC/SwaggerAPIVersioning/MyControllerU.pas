@@ -81,24 +81,9 @@ begin
 end;
 
 procedure TMyControllerV1.GetUserProfile;
-//var
-//  LClaims: TIAM4DJWTClaims;
-//  LUserID: string;
-//  LEmail: string;
-//  LRoles: TArray<string>;
-//  //  LResult: TJSONObject;
 begin
-  // Accesso facile ai claims JWT con helper
-  //  LUserID := LClaims.Subject;
-  //  LEmail := LClaims.Email;
-  //  LRoles := Context.Context.GetJWTRoles;
-  //
-  //Context.JWT.Audience
-//  if Context.Keycloak.RealmAccess.HasRole('uma_authorization') then
-//    Render(Context.JWT.ToJSON);
-
+  // Claims of the validated access token; the user is Context.IAMUser
   Render(Context.JWT.ToJSON);
-
 end;
 
 procedure TMyControllerV1.GetCustomer(id: Integer);

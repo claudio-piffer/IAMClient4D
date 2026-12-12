@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Common.Security.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -32,6 +32,10 @@ uses
   System.Net.URLClient,
   System.Hash;
 
+const
+  // TIAM4DSSLCertificateValidator.PinsVersionOf: pins whose changes cannot be seen
+  IAM4D_PINS_VERSION_UNKNOWN = -1;
+
 type
   IIAM4DSSLCertificateValidator = interface;
 
@@ -50,6 +54,18 @@ type
   /// <summary>
   /// Event handler for certificate validation notifications
   /// </summary>
+  /// <remarks>
+  /// Runs inside an HTTP request, on the thread THTTPClient validates on: the thread of the request
+  /// on Windows, Linux and Android, a thread of NSURLSession on macOS and iOS, while the thread of
+  /// the request waits. Some requests run under a lock of the component that sends them: the
+  /// Keycloak client during Configure (discovery) and during a refresh, Logout and RevokeTokens;
+  /// TIAM4DUserInfoClient during its discovery. A handler must therefore not:
+  /// - call the component whose request is validated, nor a client that shares this validator: on
+  ///   macOS and iOS it deadlocks (the thread of the request holds the lock and waits for this one),
+  ///   elsewhere it re-enters the request in progress;
+  /// - wait for the main thread or for another thread that may call that component.
+  /// Log, or hand the data to another thread without waiting.
+  /// </remarks>
   TIAM4DCertificateValidationEvent = procedure(
     Sender: TObject;
     const Certificate: TCertificate;
@@ -79,6 +95,11 @@ type
   /// Supports multiple validation modes and public key pinning.
   /// Thread-safe implementation.
   /// Use for custom certificate validation in HTTPS connections.
+  /// ValidateCertificate of an implementation of your own runs on the thread and under the locks
+  /// described for TIAM4DCertificateValidationEvent, with the same rules.
+  /// THTTPClient calls it only in svmAllowSelfSigned, with pinned keys (HasPinnedPublicKeys), or on
+  /// Android: in svmStrict without pins the platform alone validates
+  /// (TIAM4DHTTPClientSSLHelper.IsCallbackNeeded).
   /// </remarks>
   IIAM4DSSLCertificateValidator = interface
     ['{5FF8B6BC-8AF5-433F-9415-57F2ECC9F011}']
@@ -120,7 +141,8 @@ type
   /// </summary>
   /// <remarks>
   /// Thread-safe: All public methods are protected by critical section.
-  /// Validation modes: Strict (platform verdict), AllowSelfSigned (validity dates only).
+  /// Validation modes: Strict (platform verdict), AllowSelfSigned (validity dates only, compared
+  /// in UTC: TCertificate.Start and Expiry are UTC, as THTTPClient reports them).
   /// Public key pinning, in both modes: SHA-256 of TCertificate.PublicKey as the platform reports
   /// it (64 hex chars, any case). On Windows and Android it is the RSA modulus in hex: other key
   /// types cannot be pinned. A rejected certificate reports its hash in OnCertificateValidation.
@@ -136,7 +158,13 @@ type
     FPinnedPublicKeyHashes: TDictionary<string, Boolean>;
     FLock: TCriticalSection;
     FOnCertificateValidation: TIAM4DCertificateValidationEvent;
+    // Live claims (ClaimValidationMode), under FLock: only the destructor of a claim decrements it
+    FModeClaims: Integer;
+    // Changes of the pins (PinsVersion), under FLock
+    FPinsVersion: Int64;
 
+    // Under FLock
+    procedure CheckModeNotHeld(AMode: TIAM4DSSLValidationMode; AOwnClaims: Integer);
     procedure DoOnCertificateValidation(const Certificate: TCertificate;
       Accepted: Boolean; Reason: TIAM4DCertificateRejectionReason; const Message: string);
 
@@ -147,12 +175,40 @@ type
     /// <summary>
     /// Sets SSL validation mode
     /// </summary>
+    /// <exception cref="EIAM4DInvalidConfigurationException">Another mode held by a component
+    /// (ClaimValidationMode): it would change under it</exception>
     procedure SetValidationMode(AMode: TIAM4DSSLValidationMode);
 
     /// <summary>
     /// Gets current SSL validation mode
     /// </summary>
     function GetValidationMode: TIAM4DSSLValidationMode;
+
+    /// <summary>
+    /// For a component that receives the validator from its caller (TIAM4DUserInfoClient,
+    /// TIAM4DJWKSProvider: the SSLValidator of a DMVC authenticator) or owns it (the Keycloak client):
+    /// sets AMode and holds it while the returned claim lives: releasing its last reference ends it.
+    /// The claim keeps the validator alive: hold the validator through an interface, as for any
+    /// TInterfacedObject (with an object variable alone, releasing the claim frees it). Components of
+    /// the same mode share the validator; one of another mode would change it under them, so it is
+    /// refused, as is SetValidationMode to another mode.
+    /// </summary>
+    /// <exception cref="EIAM4DInvalidConfigurationException">Held by another component in another
+    /// mode: use one validator per configuration</exception>
+    function ClaimValidationMode(AMode: TIAM4DSSLValidationMode): IInterface;
+    /// <summary>
+    /// For the holder of AClaim (ClaimValidationMode): changes the mode, unless another component
+    /// holds it too
+    /// </summary>
+    /// <exception cref="EIAM4DInvalidConfigurationException">Held by another component too, or AClaim
+    /// not a claim of this validator</exception>
+    procedure ChangeClaimedValidationMode(const AClaim: IInterface; AMode: TIAM4DSSLValidationMode);
+    /// <summary>
+    /// ClaimValidationMode of a TIAM4DSSLCertificateValidator; another implementation of
+    /// IIAM4DSSLCertificateValidator gets SetValidationMode and nil (no claim)
+    /// </summary>
+    class function ClaimValidationModeOf(const AValidator: IIAM4DSSLCertificateValidator;
+      AMode: TIAM4DSSLValidationMode): IInterface; static;
 
     /// <summary>
     /// Adds SHA-256 hashes of public keys for pinning: 64 hex characters, any case (see CalculatePublicKeyHash)
@@ -170,11 +226,29 @@ type
     /// True when at least one public key is pinned
     /// </summary>
     function HasPinnedPublicKeys: Boolean;
+    /// <summary>
+    /// Counts the changes of the pins (AddPinnedPublicKeys, ClearPinnedPublicKeys): the pools of HTTP
+    /// clients reuse a client only while it is the same, since a connection the client keeps open was
+    /// checked against the pins of its time
+    /// </summary>
+    function PinsVersion: Int64;
+    /// <summary>
+    /// PinsVersion of a TIAM4DSSLCertificateValidator. Another implementation: 0 without pins,
+    /// IAM4D_PINS_VERSION_UNKNOWN with pins (their changes cannot be seen: no HTTP client is reused)
+    /// </summary>
+    class function PinsVersionOf(const AValidator: IIAM4DSSLCertificateValidator): Int64; static;
 
     /// <summary>
     /// Validates certificate based on current mode and pinning rules
     /// </summary>
     function ValidateCertificate(const Certificate: TCertificate; ASystemAccepted: Boolean): Boolean;
+    /// <summary>
+    /// As ValidateCertificate, in AMode instead of the current mode; the pins are the current ones.
+    /// For an HTTP client created for AMode: a change of the mode of a shared validator (a new
+    /// configuration) does not change how its requests in progress are checked
+    /// </summary>
+    function ValidateCertificateInMode(AMode: TIAM4DSSLValidationMode; const Certificate: TCertificate;
+      ASystemAccepted: Boolean): Boolean;
 
     /// <summary>
     /// Calculates SHA-256 hash of a public key string (whitespace and PEM headers removed);
@@ -191,10 +265,15 @@ type
     class function CalculatePublicKeyHash(const APublicKeyString: string): string;
 
     /// <summary>
-    /// Normalizes public key format by removing PEM headers and whitespace
+    /// Removes whitespace from the key text hashed for pinning (TCertificate.PublicKey); the hash
+    /// of a PEM key never matches a pin
     /// </summary>
     class function NormalizePublicKeyFormat(const APublicKey: string): string;
 
+    /// <summary>
+    /// Raised after each decision, outside the lock of the validator; exceptions of the handler are
+    /// swallowed. Thread and locks: see TIAM4DCertificateValidationEvent
+    /// </summary>
     property OnCertificateValidation: TIAM4DCertificateValidationEvent
       read FOnCertificateValidation write FOnCertificateValidation;
   end;
@@ -202,7 +281,21 @@ type
 implementation
 
 uses
+  System.TypInfo,
+  System.DateUtils,
+  IAMClient4D.Exceptions,
   IAMClient4D.Common.CryptoHashUtils;
+
+type
+  // A ClaimValidationMode: ends when its last reference is released
+  TIAM4DSSLModeClaim = class(TInterfacedObject)
+  private
+    FValidator: TIAM4DSSLCertificateValidator;
+    FValidatorRef: IIAM4DSSLCertificateValidator;
+  public
+    constructor Create(AValidator: TIAM4DSSLCertificateValidator);
+    destructor Destroy; override;
+  end;
 
 { TIAM4DSSLCertificateValidator }
 
@@ -242,6 +335,7 @@ procedure TIAM4DSSLCertificateValidator.SetValidationMode(AMode: TIAM4DSSLValida
 begin
   FLock.Enter;
   try
+    CheckModeNotHeld(AMode, 0);
     FValidationMode := AMode;
   finally
     FLock.Leave;
@@ -256,6 +350,84 @@ begin
   finally
     FLock.Leave;
   end;
+end;
+
+procedure TIAM4DSSLCertificateValidator.CheckModeNotHeld(AMode: TIAM4DSSLValidationMode; AOwnClaims: Integer);
+begin
+  if (FModeClaims > AOwnClaims) and (FValidationMode <> AMode) then
+    raise EIAM4DInvalidConfigurationException.Create(Format('SSLValidationMode %s refused: the SSL ' +
+      'certificate validator is held in %s by a component using it (a JWKS provider, a UserInfo client, a ' +
+      'Keycloak client for its configuration), and would change under it. Use one validator per configuration.',
+      [GetEnumName(TypeInfo(TIAM4DSSLValidationMode), Ord(AMode)),
+       GetEnumName(TypeInfo(TIAM4DSSLValidationMode), Ord(FValidationMode))]));
+end;
+
+function TIAM4DSSLCertificateValidator.ClaimValidationMode(AMode: TIAM4DSSLValidationMode): IInterface;
+var
+  LClaim: IInterface;
+begin
+  FLock.Enter;
+  try
+    CheckModeNotHeld(AMode, 0);
+    FValidationMode := AMode;
+    // Counted here, under the same lock as the check
+    LClaim := TIAM4DSSLModeClaim.Create(Self);
+    Inc(FModeClaims);
+  finally
+    FLock.Leave;
+  end;
+  // After the lock: Result may be the caller's variable, and the claim it held ends here
+  Result := LClaim;
+end;
+
+procedure TIAM4DSSLCertificateValidator.ChangeClaimedValidationMode(const AClaim: IInterface;
+  AMode: TIAM4DSSLValidationMode);
+begin
+  // is: False for nil and for an interface that is not a Delphi object (as would raise EInvalidCast)
+  if not ((AClaim is TIAM4DSSLModeClaim) and (TIAM4DSSLModeClaim(AClaim as TObject).FValidator = Self)) then
+    raise EIAM4DInvalidConfigurationException.Create('ChangeClaimedValidationMode: not a claim of this ' +
+      'SSL certificate validator.');
+  FLock.Enter;
+  try
+    // One claim is the caller's, alive while it holds AClaim
+    CheckModeNotHeld(AMode, 1);
+    FValidationMode := AMode;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+class function TIAM4DSSLCertificateValidator.ClaimValidationModeOf(const AValidator: IIAM4DSSLCertificateValidator;
+  AMode: TIAM4DSSLValidationMode): IInterface;
+begin
+  if AValidator is TIAM4DSSLCertificateValidator then
+    Result := (AValidator as TIAM4DSSLCertificateValidator).ClaimValidationMode(AMode)
+  else
+  begin
+    AValidator.SetValidationMode(AMode);
+    Result := nil;
+  end;
+end;
+
+{ TIAM4DSSLModeClaim }
+
+constructor TIAM4DSSLModeClaim.Create(AValidator: TIAM4DSSLCertificateValidator);
+begin
+  inherited Create;
+  FValidator := AValidator;
+  FValidatorRef := AValidator;
+end;
+
+destructor TIAM4DSSLModeClaim.Destroy;
+begin
+  // The only place a claim ends; FValidatorRef keeps the validator alive until after it
+  FValidator.FLock.Enter;
+  try
+    Dec(FValidator.FModeClaims);
+  finally
+    FValidator.FLock.Leave;
+  end;
+  inherited;
 end;
 
 procedure TIAM4DSSLCertificateValidator.AddPinnedPublicKeys(const APublicKeyHashes: TArray<string>);
@@ -305,9 +477,30 @@ begin
       LNormalizedHash := LHash.Trim.ToLower;
       FPinnedPublicKeyHashes.AddOrSetValue(LNormalizedHash, True);
     end;
+    Inc(FPinsVersion);
   finally
     FLock.Leave;
   end;
+end;
+
+function TIAM4DSSLCertificateValidator.PinsVersion: Int64;
+begin
+  FLock.Enter;
+  try
+    Result := FPinsVersion;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+class function TIAM4DSSLCertificateValidator.PinsVersionOf(const AValidator: IIAM4DSSLCertificateValidator): Int64;
+begin
+  if AValidator is TIAM4DSSLCertificateValidator then
+    Result := (AValidator as TIAM4DSSLCertificateValidator).PinsVersion
+  else if AValidator.HasPinnedPublicKeys then
+    Result := IAM4D_PINS_VERSION_UNKNOWN
+  else
+    Result := 0;
 end;
 
 function TIAM4DSSLCertificateValidator.HasPinnedPublicKeys: Boolean;
@@ -325,6 +518,7 @@ begin
   FLock.Enter;
   try
     FPinnedPublicKeyHashes.Clear;
+    Inc(FPinsVersion);
   finally
     FLock.Leave;
   end;
@@ -342,6 +536,12 @@ end;
 
 function TIAM4DSSLCertificateValidator.ValidateCertificate(const Certificate: TCertificate;
   ASystemAccepted: Boolean): Boolean;
+begin
+  Result := ValidateCertificateInMode(GetValidationMode, Certificate, ASystemAccepted);
+end;
+
+function TIAM4DSSLCertificateValidator.ValidateCertificateInMode(AMode: TIAM4DSSLValidationMode;
+  const Certificate: TCertificate; ASystemAccepted: Boolean): Boolean;
 var
   LNow: TDateTime;
   LCertHash: string;
@@ -351,11 +551,12 @@ begin
   Result := False;
   LReason := crrNone;
   LMessage := '';
-  LNow := Now;
+  // THTTPClient reports Start and Expiry in UTC on every platform
+  LNow := TDateTime.NowUTC;
 
   FLock.Enter;
   try
-    case FValidationMode of
+    case AMode of
       svmAllowSelfSigned:
         begin
           if Certificate.Subject = '' then
@@ -366,13 +567,13 @@ begin
           else if Certificate.Start > LNow then
           begin
             LReason := crrNotYetValid;
-            LMessage := Format('Certificate not yet valid (starts: %s, now: %s)',
+            LMessage := Format('Certificate not yet valid (starts: %s UTC, now: %s UTC)',
               [DateTimeToStr(Certificate.Start), DateTimeToStr(LNow)]);
           end
           else if Certificate.Expiry < LNow then
           begin
             LReason := crrExpired;
-            LMessage := Format('Certificate expired (expiry: %s, now: %s)',
+            LMessage := Format('Certificate expired (expiry: %s UTC, now: %s UTC)',
               [DateTimeToStr(Certificate.Expiry), DateTimeToStr(LNow)]);
           end;
         end;

@@ -74,7 +74,7 @@
         <VerInfo_Locale>1033</VerInfo_Locale>
         <VerInfo_Keys>CompanyName=;FileDescription=$(MSBuildProjectName);FileVersion=1.0.0.0;InternalName=;LegalCopyright=;LegalTrademarks=;OriginalFilename=;ProgramID=com.embarcadero.$(MSBuildProjectName);ProductName=$(MSBuildProjectName);ProductVersion=1.0.0.0;Comments=</VerInfo_Keys>
         <Custom_Styles>&quot;Iceberg Classico|VCLSTYLE|$(BDSCOMMONDIR)\Styles\IcebergClassico.vsf&quot;</Custom_Styles>
-        <DCC_UnitSearchPath>../../../src;../../../src/Lib/DelphiCSPRNG/src;../../../src/Lib/LockBox3/ciphers;../../../src/Lib/LockBox3/cryptography;../../../src/Lib/LockBox3/hashes;../../../src/Lib/LockBox3/library surface;../../../src/Lib/LockBox3/RSA;../../../src/Lib/LockBox3/utilities;$(DCC_UnitSearchPath)</DCC_UnitSearchPath>
+        <DCC_UnitSearchPath>../../../src;../../../src/Lib/LockBox3/ciphers;../../../src/Lib/LockBox3/cryptography;../../../src/Lib/LockBox3/hashes;../../../src/Lib/LockBox3/library surface;../../../src/Lib/LockBox3/RSA;../../../src/Lib/LockBox3/utilities;$(DCC_UnitSearchPath)</DCC_UnitSearchPath>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Base_Win32)'!=''">
         <DCC_Namespace>Winapi;System.Win;Data.Win;Datasnap.Win;Web.Win;Soap.Win;Xml.Win;Bde;$(DCC_Namespace)</DCC_Namespace>

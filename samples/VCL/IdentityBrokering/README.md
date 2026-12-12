@@ -1,5 +1,7 @@
 # Identity Brokering (VCL sample)
 
+**English** | [Italiano](README.it.md)
+
 VCL demo of IAMClient4D identity brokering: login straight to Microsoft Entra ID, a personal Microsoft account, Google, Facebook, SPID or CIE ID through Keycloak (`kc_idp_hint`), and the identity providers configured from the application through the Keycloak Admin REST API. Win32 and Win64, RAD Studio 13.
 
 ## Keycloak

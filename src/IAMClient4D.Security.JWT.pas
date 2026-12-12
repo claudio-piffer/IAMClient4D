@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Security.JWT.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -73,64 +73,91 @@ type
     /// stops being accepted within this time</summary>
     MAX_TOKEN_CACHE_ENTRY_AGE_SECONDS = 300;
   type
-    /// <summary>Validated token: parsed claims (owned, never modified) and the end of the hit window (UTC):
-    /// exp minus the pre-expiry buffer, iat plus the max age, at most MAX_TOKEN_CACHE_ENTRY_AGE_SECONDS.</summary>
+    /// <summary>Validated token: parsed claims (owned, never modified) and the end of the hit window:
+    /// exp minus the pre-expiry buffer and iat plus the max age (UTC), and at most
+    /// MAX_TOKEN_CACHE_ENTRY_AGE_SECONDS after it was cached (monotonic clock).</summary>
     TTokenCacheEntry = class
     public
       Claims: TJSONObject;
       ValidUntil: TDateTime;
-      // LRU: updated with TInterlocked under the read lock
-      LastUsedTicks: Int64;
+      // TIAM4DPlatformUtils.MonotonicMilliseconds
+      AgeLimitMs: Int64;
+      // LRU: TIAM4DPlatformUtils.MonotonicMilliseconds, updated with TInterlocked under the read lock
+      LastUsedMs: Int64;
       destructor Destroy; override;
     end;
+
+    /// <summary>
+    /// A jti seen: remembered while its token is accepted (exp plus skew, UTC) and for at least the
+    /// jti TTL (monotonic clock)
+    /// </summary>
+    TJtiEntry = record
+      ExpiryUTC: TDateTime;
+      KeepUntilMs: Int64;
+    end;
+
+    /// <summary>
+    /// What a token is validated against, as the setters left it. A validation works on the copy
+    /// it took at its start; the arrays are replaced by the setters, never changed in place.
+    /// </summary>
+    TPolicy = record
+      AudienceValidationEnabled: Boolean;
+      ExpectedAzp: string;
+      RequireAzpWhenMultipleAud: Boolean;
+      ClockSkewSeconds: Integer;
+      AllowedAlgs: TArray<string>; // allow-list (e.g. ['RS256','PS256'])
+      StrictTyp: Boolean; // True: header typ must be one of AllowedHeaderTypes
+      AllowedHeaderTypes: TArray<string>; // normalized: lower case, without 'application/'
+      ExpectedTokenType: string; // typ claim of the payload ('' = not checked)
+      JtiValidationEnabled: Boolean; // replay prevention
+      JtiCacheTTL: Integer; // seconds
+      IatMaxAge: Integer; // seconds, 0 = disabled
+      TokenCacheEnabled: Boolean;
+      TokenCachePreExpiryBuffer: Integer; // seconds before exp to remove from cache
+      // Incremented by every change and by ClearTokenCache: the token cache holds only tokens
+      // validated at the current value
+      Generation: Int64;
+    end;
   private
+    // Set by the constructor, never changed
     FExpectedIssuer: string;
     FExpectedAudience: string;
-    FAudienceValidationEnabled: Boolean;
-    FExpectedAzp: string;
-    FRequireAzpWhenMultipleAud: Boolean;
-    FClockSkewSeconds: Integer;
 
     FSignatureVerifier: IIAM4DJWTSignatureVerifier;
     FJWKSProvider: IIAM4DJWKSProvider;
     FHTTPConfig: TIAM4DHTTPClientConfig;
 
-    FAllowedAlgs: TArray<string>; // allow-list (e.g. ['RS256','PS256'])
-    FStrictTyp: Boolean; // True: header typ must be one of FAllowedHeaderTypes
-    FAllowedHeaderTypes: TArray<string>; // normalized: lower case, without 'application/'
-    FExpectedTokenType: string; // typ claim of the payload ('' = not checked)
+    // Guarded by FTokenCacheLock, as the token cache it rules
+    FPolicy: TPolicy;
 
     // Replay prevention (jti cache)
-    FJtiValidationEnabled: Boolean;
-    FJtiCache: TDictionary<string, TDateTime>;
-    FJtiCacheTTL: Integer; // seconds
+    FJtiCache: TDictionary<string, TJtiEntry>;
     FJtiCacheLock: TObject;
-    FLastJtiCleanup: TDateTime; // UTC timestamp of last cleanup
-
-    // Token age validation (iat)
-    FIatMaxAge: Integer; // seconds, 0 = disabled
+    FLastJtiCleanup: Int64; // last cleanup, TIAM4DPlatformUtils.MonotonicMilliseconds
 
     // Validated token cache (avoids re-validation of same token)
-    FTokenCacheEnabled: Boolean;
     FTokenCache: TObjectDictionary<string, TTokenCacheEntry>;
     FTokenCacheLock: TLightweightMREW;
     FMaxTokenCacheEntries: Integer;
     FTokenCacheCleanupInterval: Integer; // seconds
-    FTokenCachePreExpiryBuffer: Integer; // seconds before exp to remove from cache
-    FLastTokenCacheCleanup: TDateTime; // UTC timestamp of last cleanup
+    FLastTokenCacheCleanup: Int64; // last cleanup, TIAM4DPlatformUtils.MonotonicMilliseconds
 
-    function ValidateClaims(const Claims: TJSONObject; const ExpectedIssuer, ExpectedAudience: string): Boolean;
+    /// <summary>The policy of this moment, for one validation</summary>
+    function PolicySnapshot: TPolicy;
+    /// <summary>
+    /// After a change of FPolicy, write lock held: empties the token cache and starts a new
+    /// generation, so that a validation still running under the old policy is not cached.
+    /// </summary>
+    procedure PolicyChanged;
+
+    /// <summary>Raises EIAM4DSecurityValidationException at the first claim not valid</summary>
+    procedure ValidateClaims(const APolicy: TPolicy; const Claims: TJSONObject;
+      const ExpectedIssuer, ExpectedAudience: string);
     function GetUtcNow: TDateTime;
     function InternalVerifySignature(const ASigningInput: string; const ASignatureBytes: TBytes; const APublicKeyJWK: TJSONObject; const AAlg: string): Boolean;
 
-    function IsAlgAllowed(const AAlg: string): Boolean;
-    function IsHeaderTypeAllowed(const ATyp: string): Boolean;
-    /// <summary>
-    /// True for a canonical base64url segment: alphabet A-Z a-z 0-9 - _, no padding, no length
-    /// of 4n+1, unused bits of the last character zero (the decoder skips other characters and
-    /// drops those bits, so different strings would give the same token).
-    /// </summary>
-    class function IsBase64URLSegment(const ASegment: string): Boolean; static;
+    function IsAlgAllowed(const APolicy: TPolicy; const AAlg: string): Boolean;
+    function IsHeaderTypeAllowed(const APolicy: TPolicy; const ATyp: string): Boolean;
     /// <summary>
     /// Normalizes issuer URL by removing trailing slash for consistent comparison.
     /// </summary>
@@ -142,11 +169,12 @@ type
 
     // JTI cache management
     procedure CleanupExpiredJtiEntries;
-    function TryRegisterJti(const AJti: string; AExpiryUTC: TDateTime): Boolean;
+    function TryRegisterJti(const APolicy: TPolicy; const AJti: string; AExpiryUTC: TDateTime): Boolean;
 
     // Token validation cache management
-    function TryGetCachedToken(const AToken: string; out AClaims: TJSONObject): Boolean;
-    procedure AddTokenToCache(const AToken: string; const AClaims: TJSONObject);
+    function TryGetCachedToken(const APolicy: TPolicy; const AToken: string; out AClaims: TJSONObject): Boolean;
+    /// <summary>Caches a token validated under APolicy, unless the policy changed meanwhile</summary>
+    procedure AddTokenToCache(const APolicy: TPolicy; const AToken: string; const AClaims: TJSONObject);
     procedure CleanupExpiredTokens;
     /// <summary>Drops the least recently used entries until ACount are free</summary>
     procedure EvictOldestTokens(ACount: Integer);
@@ -372,6 +400,15 @@ type
 function TryGetNumericDateClaim(const AClaims: TJSONObject; const AName: string; out AValue: Int64;
   ARoundUp: Boolean = False): Boolean;
 
+/// <summary>
+/// at_hash, c_hash or s_hash of AValue (OpenID Connect Core 3.1.3.6, 3.3.2.11) for the alg of the
+/// JWS header of the id_token: base64url, without padding, of the left half of the SHA-2 hash of
+/// the octets of AValue (UTF-8: ASCII for a token). SHA-256 for RS256, PS256, ES256 and HS256,
+/// SHA-384 and SHA-512 for the 384 and 512 variants
+/// </summary>
+/// <exception cref="ENotSupportedException">Another alg (none, EdDSA, ...)</exception>
+function ComputeOIDCTokenHash(const AAlg, AValue: string): string;
+
 implementation
 
 uses
@@ -382,6 +419,7 @@ uses
   IAMClient4D.Common.SecureMemory,
   IAMClient4D.Security.JWT.Verifiers.Universal,
   IAMClient4D.Security.JWT.JWKS,
+  IAMClient4D.Common.PlatformUtils,
   IAMClient4D.Exceptions;
 
 const
@@ -419,6 +457,50 @@ begin
   Result := True;
 end;
 
+// RFC 7515 4, RFC 7519 4: names must be unique; the RTL keeps every pair and Values[] returns the
+// first, so a duplicate is refused. Every object of the tree, exact names; no recursion: the
+// payload is read before the signature check
+function TryFindDuplicateName(const AValue: TJSONValue; out AName: string): Boolean;
+var
+  LPending: TStack<TJSONValue>;
+  LNames: TDictionary<string, Byte>;
+  LCurrent: TJSONValue;
+  LPair: TJSONPair;
+  LItem: TJSONValue;
+begin
+  Result := False;
+  AName := '';
+  LPending := TStack<TJSONValue>.Create;
+  LNames := TDictionary<string, Byte>.Create;
+  try
+    LPending.Push(AValue);
+    while LPending.Count > 0 do
+    begin
+      LCurrent := LPending.Pop;
+      if LCurrent is TJSONObject then
+      begin
+        LNames.Clear;
+        for LPair in TJSONObject(LCurrent) do
+        begin
+          if LNames.ContainsKey(LPair.JsonString.Value) then
+          begin
+            AName := LPair.JsonString.Value;
+            Exit(True);
+          end;
+          LNames.Add(LPair.JsonString.Value, 0);
+          LPending.Push(LPair.JsonValue);
+        end;
+      end
+      else if LCurrent is TJSONArray then
+        for LItem in TJSONArray(LCurrent) do
+          LPending.Push(LItem);
+    end;
+  finally
+    LNames.Free;
+    LPending.Free;
+  end;
+end;
+
 { TIAM4DJWTValidator }
 
 procedure TIAM4DJWTValidator.DoInit(const AExpectedIssuer, AExpectedAudience: string;
@@ -440,32 +522,28 @@ begin
 
   FExpectedIssuer := AExpectedIssuer;
   FExpectedAudience := AExpectedAudience;
-  FAudienceValidationEnabled := True;
-  FExpectedAzp := '';
-  FRequireAzpWhenMultipleAud := True;
-  FClockSkewSeconds := 5;
+  FPolicy := Default(TPolicy);
+  FPolicy.AudienceValidationEnabled := True;
+  FPolicy.RequireAzpWhenMultipleAud := True;
+  FPolicy.ClockSkewSeconds := 5;
 
-  FAllowedAlgs := FSignatureVerifier.GetSupportedAlgorithms;
-  FStrictTyp := True;
-  FAllowedHeaderTypes := ['jwt'];
-  FExpectedTokenType := '';
+  FPolicy.AllowedAlgs := Copy(FSignatureVerifier.GetSupportedAlgorithms);
+  FPolicy.StrictTyp := True;
+  FPolicy.AllowedHeaderTypes := ['jwt'];
 
-  FJtiValidationEnabled := False;
-  FJtiCache := TDictionary<string, TDateTime>.Create;
-  FJtiCacheTTL := 3600;
+  // Replay prevention and iat max age: off by default
+  FPolicy.JtiCacheTTL := 3600;
+  FJtiCache := TDictionary<string, TJtiEntry>.Create;
   FJtiCacheLock := TObject.Create;
-  FLastJtiCleanup := 0;
-
-  // Initialize iat max age (disabled by default)
-  FIatMaxAge := 0;
+  FLastJtiCleanup := TIAM4DPlatformUtils.MonotonicMilliseconds;
 
   // Initialize token validation cache (enabled by default)
-  FTokenCacheEnabled := True;
+  FPolicy.TokenCacheEnabled := True;
+  FPolicy.TokenCachePreExpiryBuffer := DEFAULT_TOKEN_CACHE_PRE_EXPIRY_BUFFER;
   FTokenCache := TObjectDictionary<string, TTokenCacheEntry>.Create([doOwnsValues]);
   FMaxTokenCacheEntries := DEFAULT_MAX_TOKEN_CACHE_ENTRIES;
   FTokenCacheCleanupInterval := DEFAULT_TOKEN_CACHE_CLEANUP_INTERVAL;
-  FTokenCachePreExpiryBuffer := DEFAULT_TOKEN_CACHE_PRE_EXPIRY_BUFFER;
-  FLastTokenCacheCleanup := 0;
+  FLastTokenCacheCleanup := TIAM4DPlatformUtils.MonotonicMilliseconds;
 end;
 
 constructor TIAM4DJWTValidator.Create(const AExpectedIssuer, AExpectedAudience: string;
@@ -551,9 +629,26 @@ begin
   inherited;
 end;
 
+function TIAM4DJWTValidator.PolicySnapshot: TPolicy;
+begin
+  FTokenCacheLock.BeginRead;
+  try
+    Result := FPolicy;
+  finally
+    FTokenCacheLock.EndRead;
+  end;
+end;
+
+procedure TIAM4DJWTValidator.PolicyChanged;
+begin
+  Inc(FPolicy.Generation);
+  if Assigned(FTokenCache) then
+    FTokenCache.Clear;
+end;
+
 function TIAM4DJWTValidator.GetClockSkewSeconds: Integer;
 begin
-  Result := FClockSkewSeconds;
+  Result := PolicySnapshot.ClockSkewSeconds;
 end;
 
 function TIAM4DJWTValidator.GetExpectedAudience: string;
@@ -563,7 +658,7 @@ end;
 
 function TIAM4DJWTValidator.GetAudienceValidationEnabled: Boolean;
 begin
-  Result := FAudienceValidationEnabled;
+  Result := PolicySnapshot.AudienceValidationEnabled;
 end;
 
 function TIAM4DJWTValidator.GetExpectedIssuer: string;
@@ -583,16 +678,21 @@ begin
   if AValue > MAX_CLOCK_SKEW_SECONDS then
     raise EIAM4DSecurityValidationException.CreateFmt(
       'Clock skew seconds must be <= %d (5 minutes). Higher values weaken security.', [MAX_CLOCK_SKEW_SECONDS]);
-  FClockSkewSeconds := AValue;
-  ClearTokenCache;
+  FTokenCacheLock.BeginWrite;
+  try
+    FPolicy.ClockSkewSeconds := AValue;
+    PolicyChanged;
+  finally
+    FTokenCacheLock.EndWrite;
+  end;
 end;
 
-function TIAM4DJWTValidator.IsAlgAllowed(const AAlg: string): Boolean;
+function TIAM4DJWTValidator.IsAlgAllowed(const APolicy: TPolicy; const AAlg: string): Boolean;
 var
   LAllowed: string;
 begin
   // RFC 7515 4.1.1: alg values are case-sensitive
-  for LAllowed in FAllowedAlgs do
+  for LAllowed in APolicy.AllowedAlgs do
     if LAllowed = AAlg then
       Exit(True);
   Result := False;
@@ -603,7 +703,8 @@ begin
   Result := S.TrimRight(['/']);
 end;
 
-function TIAM4DJWTValidator.ValidateClaims(const Claims: TJSONObject; const ExpectedIssuer, ExpectedAudience: string): Boolean;
+procedure TIAM4DJWTValidator.ValidateClaims(const APolicy: TPolicy; const Claims: TJSONObject;
+  const ExpectedIssuer, ExpectedAudience: string);
 var
   LIssuer: string;
   LAudienceValue: TJSONValue;
@@ -638,7 +739,7 @@ begin
   if not SecureCompareIssuer(LIssuer, LExpected) then
     raise EIAM4DJWTIssuerMismatchException.Create(LExpected, LIssuer);
 
-  if FAudienceValidationEnabled then
+  if APolicy.AudienceValidationEnabled then
   begin
     // An empty expected audience would match no token, or an aud "" element: a configuration error
     if ExpectedAudience.Trim.IsEmpty then
@@ -684,18 +785,18 @@ begin
 
   LAzp := Claims.GetValue<string>('azp', '');
 
-  if not FExpectedAzp.Trim.IsEmpty then
+  if not APolicy.ExpectedAzp.Trim.IsEmpty then
   begin
     if LAzp.Trim.IsEmpty then
       raise EIAM4DSecurityValidationException.Create('Missing authorized party (azp) claim.');
 
-    if not SecureCompareAzp(LAzp, FExpectedAzp) then
+    if not SecureCompareAzp(LAzp, APolicy.ExpectedAzp) then
       raise EIAM4DSecurityValidationException.CreateFmt(
-        'Invalid authorized party. Expected "%s", got "%s".', [FExpectedAzp, LAzp]);
+        'Invalid authorized party. Expected "%s", got "%s".', [APolicy.ExpectedAzp, LAzp]);
   end
-  else if FAudienceValidationEnabled then
+  else if APolicy.AudienceValidationEnabled then
   begin
-    if LIsMultipleAud and FRequireAzpWhenMultipleAud then
+    if LIsMultipleAud and APolicy.RequireAzpWhenMultipleAud then
     begin
       if LAzp.Trim.IsEmpty then
         raise EIAM4DSecurityValidationException.Create(
@@ -703,14 +804,14 @@ begin
     end;
   end;
 
-  if FJtiValidationEnabled then
+  if APolicy.JtiValidationEnabled then
   begin
     LJti := Claims.GetValue<string>('jti', '');
     if LJti.Trim.IsEmpty then
       raise EIAM4DSecurityValidationException.Create('Missing JWT ID (jti) claim - required when jti validation is enabled.');
   end;
 
-  if FIatMaxAge > 0 then
+  if APolicy.IatMaxAge > 0 then
   begin
     if not TryGetNumericDateClaim(Claims, 'iat', LIatTimestamp) then
       LIatTimestamp := 0;
@@ -719,16 +820,16 @@ begin
 
     LIatDateTime := System.DateUtils.UnixToDateTime(LIatTimestamp);
 
-    if LIatDateTime > LCurrentTimeUTC + (FClockSkewSeconds / IAM4D_SECOND_PER_DAY) then
+    if LIatDateTime > LCurrentTimeUTC + (APolicy.ClockSkewSeconds / IAM4D_SECOND_PER_DAY) then
       raise EIAM4DSecurityValidationException.CreateFmt(
         'Token iat claim is in the future (UTC: %s, Now+Skew (UTC): %s).',
         [FormatDateTime('yyyy-mm-dd hh:nn:ss', LIatDateTime),
-          FormatDateTime('yyyy-mm-dd hh:nn:ss', LCurrentTimeUTC + (FClockSkewSeconds / IAM4D_SECOND_PER_DAY))]);
+          FormatDateTime('yyyy-mm-dd hh:nn:ss', LCurrentTimeUTC + (APolicy.ClockSkewSeconds / IAM4D_SECOND_PER_DAY))]);
 
-    if SecondsBetween(LCurrentTimeUTC, LIatDateTime) > FIatMaxAge then
+    if SecondsBetween(LCurrentTimeUTC, LIatDateTime) > APolicy.IatMaxAge then
       raise EIAM4DSecurityValidationException.CreateFmt(
         'Token is too old. Issued at (UTC): %s, Max age: %d seconds.',
-        [FormatDateTime('yyyy-mm-dd hh:nn:ss', LIatDateTime), FIatMaxAge]);
+        [FormatDateTime('yyyy-mm-dd hh:nn:ss', LIatDateTime), APolicy.IatMaxAge]);
   end;
 
   if not TryGetNumericDateClaim(Claims, 'exp', LExpiryTimestamp) then
@@ -738,10 +839,10 @@ begin
 
   LExpiryDateTime := System.DateUtils.UnixToDateTime(LExpiryTimestamp);
 
-  if LExpiryDateTime <= LCurrentTimeUTC - (FClockSkewSeconds / IAM4D_SECOND_PER_DAY) then
+  if LExpiryDateTime <= LCurrentTimeUTC - (APolicy.ClockSkewSeconds / IAM4D_SECOND_PER_DAY) then
     raise EIAM4DSecurityValidationException.CreateFmt('Token expired. Expiration (UTC): %s, Now-Skew (UTC): %s.',
       [FormatDateTime('yyyy-mm-dd hh:nn:ss', LExpiryDateTime),
-        FormatDateTime('yyyy-mm-dd hh:nn:ss', LCurrentTimeUTC - (FClockSkewSeconds / IAM4D_SECOND_PER_DAY))],
+        FormatDateTime('yyyy-mm-dd hh:nn:ss', LCurrentTimeUTC - (APolicy.ClockSkewSeconds / IAM4D_SECOND_PER_DAY))],
       ecJWTExpired);
 
   if not TryGetNumericDateClaim(Claims, 'nbf', LNotBeforeTimestamp, True) then
@@ -751,18 +852,16 @@ begin
     LNotBeforeDateTime := System.DateUtils.UnixToDateTime(LNotBeforeTimestamp);
 
     // RFC 7519 4.1.5: the skew tolerates an issuer clock ahead of ours
-    if LCurrentTimeUTC + (FClockSkewSeconds / IAM4D_SECOND_PER_DAY) < LNotBeforeDateTime then
+    if LCurrentTimeUTC + (APolicy.ClockSkewSeconds / IAM4D_SECOND_PER_DAY) < LNotBeforeDateTime then
       raise EIAM4DSecurityValidationException.CreateFmt('Token used before not-before time. NBF (UTC): %s, Now+Skew (UTC): %s.',
         [FormatDateTime('yyyy-mm-dd hh:nn:ss', LNotBeforeDateTime),
-          FormatDateTime('yyyy-mm-dd hh:nn:ss', LCurrentTimeUTC + (FClockSkewSeconds / IAM4D_SECOND_PER_DAY))],
+          FormatDateTime('yyyy-mm-dd hh:nn:ss', LCurrentTimeUTC + (APolicy.ClockSkewSeconds / IAM4D_SECOND_PER_DAY))],
         ecJWTNotYetValid);
   end;
 
   // Check and add in one step: two parallel requests with the same token cannot both pass
-  if FJtiValidationEnabled and not TryRegisterJti(LJti, LExpiryDateTime) then
+  if APolicy.JtiValidationEnabled and not TryRegisterJti(APolicy, LJti, LExpiryDateTime) then
     raise EIAM4DSecurityValidationException.CreateFmt('Token replay detected: jti "%s" has already been used.', [LJti]);
-
-  Result := True;
 end;
 
 function TIAM4DJWTValidator.InternalVerifySignature(const ASigningInput: string; const ASignatureBytes: TBytes; const APublicKeyJWK: TJSONObject; const AAlg: string): Boolean;
@@ -778,19 +877,22 @@ var
   LHeaderJSON: TJSONObject;
   LPublicKeyJWK: TJSONObject;
   LKeyAlg, LTypClaim: TJSONValue;
-  LKid, LAlg, LIssuer, LTyp, LExpectedIssuer: string;
+  LKid, LAlg, LIssuer, LTyp, LExpectedIssuer, LDuplicate: string;
   LMustFreePublicKey: Boolean;
   LKeySelector: IIAM4DJWKSKeySelector;
+  LPolicy: TPolicy;
 begin
-  Result := False;
   AClaims := nil;
   LPublicKeyJWK := nil;
   LHeaderJSON := nil;
   LMustFreePublicKey := False;
 
+  // One policy for the whole validation: a setter called meanwhile rules the next one
+  LPolicy := PolicySnapshot;
+
   // A token validated before skips signature and claims checks (no cache with jti validation:
   // a token is accepted once)
-  if TryGetCachedToken(AToken, AClaims) then
+  if TryGetCachedToken(LPolicy, AToken, AClaims) then
     Exit(True);
 
   try
@@ -810,8 +912,9 @@ begin
       LSignatureB64 := LParts[2];
 
       // An empty signature (alg none) is refused by the alg checks, with their own message
-      if not (IsBase64URLSegment(LHeaderB64) and IsBase64URLSegment(LPayloadB64) and
-        (LSignatureB64.IsEmpty or IsBase64URLSegment(LSignatureB64))) then
+      if not (TIAM4DJWKReader.IsCanonicalBase64URL(LHeaderB64) and
+        TIAM4DJWKReader.IsCanonicalBase64URL(LPayloadB64) and
+        (LSignatureB64.IsEmpty or TIAM4DJWKReader.IsCanonicalBase64URL(LSignatureB64))) then
         raise EIAM4DSecurityValidationException.Create(
           'Invalid JWT format: each part must be base64url without padding (RFC 7515 2).');
 
@@ -839,6 +942,13 @@ begin
       LHeaderJSON := TIAM4DJSONUtils.SafeParseJSONObject(TEncoding.UTF8.GetString(LHeaderBytes), 'JWT header');
       AClaims := TIAM4DJSONUtils.SafeParseJSONObject(TEncoding.UTF8.GetString(LPayloadBytes), 'JWT payload');
 
+      if TryFindDuplicateName(LHeaderJSON, LDuplicate) then
+        raise EIAM4DSecurityValidationException.CreateFmt(
+          'JWT header has the name "%s" more than once (RFC 7515 4).', [LDuplicate]);
+      if TryFindDuplicateName(AClaims, LDuplicate) then
+        raise EIAM4DSecurityValidationException.CreateFmt(
+          'JWT payload has the name "%s" more than once (RFC 7519 4).', [LDuplicate]);
+
       LKid := LHeaderJSON.GetValue<string>('kid', '');
       LAlg := LHeaderJSON.GetValue<string>('alg', '');
       LTyp := LHeaderJSON.GetValue<string>('typ', '');
@@ -849,15 +959,15 @@ begin
       if SameText(LAlg, 'none') then
         raise EIAM4DSecurityValidationException.Create('JWT with alg=none is not allowed.');
 
-      if not IsAlgAllowed(LAlg) then
+      if not IsAlgAllowed(LPolicy, LAlg) then
         raise EIAM4DSecurityValidationException.CreateFmt('JWT algorithm "%s" not allowed by policy.', [LAlg]);
 
-      if FStrictTyp and not IsHeaderTypeAllowed(LTyp) then
+      if LPolicy.StrictTyp and not IsHeaderTypeAllowed(LPolicy, LTyp) then
       begin
-        if (Length(FAllowedHeaderTypes) = 1) and (FAllowedHeaderTypes[0] = 'jwt') then
+        if (Length(LPolicy.AllowedHeaderTypes) = 1) and (LPolicy.AllowedHeaderTypes[0] = 'jwt') then
           raise EIAM4DSecurityValidationException.Create('JWT header typ is missing or not "JWT".');
         raise EIAM4DSecurityValidationException.CreateFmt('JWT header typ "%s" is missing or not one of %s.',
-          [LTyp, string.Join(', ', FAllowedHeaderTypes)]);
+          [LTyp, string.Join(', ', LPolicy.AllowedHeaderTypes)]);
       end;
 
       // RFC 7515 4.1.11: no extension is supported, so a token that requires one is refused
@@ -865,13 +975,13 @@ begin
         raise EIAM4DSecurityValidationException.Create(
           'JWT header crit lists extensions that are not supported (RFC 7515 4.1.11).');
 
-      if not FExpectedTokenType.IsEmpty then
+      if not LPolicy.ExpectedTokenType.IsEmpty then
       begin
         LTypClaim := AClaims.Values['typ'];
         if Assigned(LTypClaim) and not ((LTypClaim is TJSONString) and
-          SameStr(TJSONString(LTypClaim).Value, FExpectedTokenType)) then
+          SameStr(TJSONString(LTypClaim).Value, LPolicy.ExpectedTokenType)) then
           raise EIAM4DSecurityValidationException.CreateFmt(
-            'JWT typ claim %s is not the expected token type "%s".', [LTypClaim.ToJSON, FExpectedTokenType]);
+            'JWT typ claim %s is not the expected token type "%s".', [LTypClaim.ToJSON, LPolicy.ExpectedTokenType]);
       end;
 
       LIssuer := AClaims.GetValue<string>('iss', '');
@@ -903,11 +1013,10 @@ begin
       if not InternalVerifySignature(ASigningInput, LSignatureBytes, LPublicKeyJWK, LAlg) then
         raise EIAM4DJWTSignatureInvalidException.Create(LKid, LAlg);
 
-      if not ValidateClaims(AClaims, FExpectedIssuer, FExpectedAudience) then
-        Exit;
+      ValidateClaims(LPolicy, AClaims, FExpectedIssuer, FExpectedAudience);
 
       // Add validated token to cache for future requests
-      AddTokenToCache(AToken, AClaims);
+      AddTokenToCache(LPolicy, AToken, AClaims);
 
       Result := True;
     except
@@ -937,14 +1046,24 @@ end;
 
 procedure TIAM4DJWTValidator.SetAllowedAlgs(const AAlgs: TArray<string>);
 begin
-  FAllowedAlgs := Copy(AAlgs);
-  ClearTokenCache;
+  FTokenCacheLock.BeginWrite;
+  try
+    FPolicy.AllowedAlgs := Copy(AAlgs);
+    PolicyChanged;
+  finally
+    FTokenCacheLock.EndWrite;
+  end;
 end;
 
 procedure TIAM4DJWTValidator.SetStrictTyp(const AValue: Boolean);
 begin
-  FStrictTyp := AValue;
-  ClearTokenCache;
+  FTokenCacheLock.BeginWrite;
+  try
+    FPolicy.StrictTyp := AValue;
+    PolicyChanged;
+  finally
+    FTokenCacheLock.EndWrite;
+  end;
 end;
 
 function NormalizeHeaderType(const AValue: string): string;
@@ -968,18 +1087,23 @@ begin
       raise EArgumentException.Create('Allowed header type cannot be empty');
     LTypes := LTypes + [NormalizeHeaderType(LType)];
   end;
-  FAllowedHeaderTypes := LTypes;
-  ClearTokenCache;
+  FTokenCacheLock.BeginWrite;
+  try
+    FPolicy.AllowedHeaderTypes := LTypes;
+    PolicyChanged;
+  finally
+    FTokenCacheLock.EndWrite;
+  end;
 end;
 
-function TIAM4DJWTValidator.IsHeaderTypeAllowed(const ATyp: string): Boolean;
+function TIAM4DJWTValidator.IsHeaderTypeAllowed(const APolicy: TPolicy; const ATyp: string): Boolean;
 var
   LTyp, LAllowed: string;
 begin
   LTyp := NormalizeHeaderType(ATyp);
   if LTyp.IsEmpty then
     Exit(False);
-  for LAllowed in FAllowedHeaderTypes do
+  for LAllowed in APolicy.AllowedHeaderTypes do
     if LAllowed = LTyp then
       Exit(True);
   Result := False;
@@ -987,59 +1111,51 @@ end;
 
 procedure TIAM4DJWTValidator.SetExpectedTokenType(const AValue: string);
 begin
-  FExpectedTokenType := AValue.Trim;
-  ClearTokenCache;
-end;
-
-class function TIAM4DJWTValidator.IsBase64URLSegment(const ASegment: string): Boolean;
-var
-  C: Char;
-  LValue: Integer;
-begin
-  if (ASegment = '') or (Length(ASegment) mod 4 = 1) then
-    Exit(False);
-  for C in ASegment do
-    if not CharInSet(C, ['A'..'Z', 'a'..'z', '0'..'9', '-', '_']) then
-      Exit(False);
-  // 4n+2 characters: the last carries 2 bits of data and 4 unused; 4n+3: 4 bits and 2 unused
-  C := ASegment[High(ASegment)];
-  case C of
-    'A'..'Z': LValue := Ord(C) - Ord('A');
-    'a'..'z': LValue := Ord(C) - Ord('a') + 26;
-    '0'..'9': LValue := Ord(C) - Ord('0') + 52;
-    '-': LValue := 62;
-  else
-    LValue := 63;
-  end;
-  case Length(ASegment) mod 4 of
-    2: Result := (LValue and $0F) = 0;
-    3: Result := (LValue and $03) = 0;
-  else
-    Result := True;
+  FTokenCacheLock.BeginWrite;
+  try
+    FPolicy.ExpectedTokenType := AValue.Trim;
+    PolicyChanged;
+  finally
+    FTokenCacheLock.EndWrite;
   end;
 end;
 
 function TIAM4DJWTValidator.GetExpectedAzp: string;
 begin
-  Result := FExpectedAzp;
+  Result := PolicySnapshot.ExpectedAzp;
 end;
 
 procedure TIAM4DJWTValidator.SetExpectedAzp(const AValue: string);
 begin
-  FExpectedAzp := AValue;
-  ClearTokenCache;
+  FTokenCacheLock.BeginWrite;
+  try
+    FPolicy.ExpectedAzp := AValue;
+    PolicyChanged;
+  finally
+    FTokenCacheLock.EndWrite;
+  end;
 end;
 
 procedure TIAM4DJWTValidator.SetAudienceValidationEnabled(const AValue: Boolean);
 begin
-  FAudienceValidationEnabled := AValue;
-  ClearTokenCache;
+  FTokenCacheLock.BeginWrite;
+  try
+    FPolicy.AudienceValidationEnabled := AValue;
+    PolicyChanged;
+  finally
+    FTokenCacheLock.EndWrite;
+  end;
 end;
 
 procedure TIAM4DJWTValidator.SetRequireAzpWhenMultipleAud(const AValue: Boolean);
 begin
-  FRequireAzpWhenMultipleAud := AValue;
-  ClearTokenCache;
+  FTokenCacheLock.BeginWrite;
+  try
+    FPolicy.RequireAzpWhenMultipleAud := AValue;
+    PolicyChanged;
+  finally
+    FTokenCacheLock.EndWrite;
+  end;
 end;
 
 procedure TIAM4DJWTValidator.SetJtiValidation(const AEnabled: Boolean; const ATTLSeconds: Integer);
@@ -1049,11 +1165,16 @@ begin
   if ATTLSeconds > 86400 then // 24 hours max
     raise EIAM4DSecurityValidationException.Create('JTI cache TTL must be <= 86400 (24 hours)');
 
-  FJtiValidationEnabled := AEnabled;
-  FJtiCacheTTL := ATTLSeconds;
-
   // With jti validation the token cache is not used
-  ClearTokenCache;
+  FTokenCacheLock.BeginWrite;
+  try
+    FPolicy.JtiValidationEnabled := AEnabled;
+    FPolicy.JtiCacheTTL := ATTLSeconds;
+    PolicyChanged;
+  finally
+    FTokenCacheLock.EndWrite;
+  end;
+  // Its own lock, never taken inside the other
   if not AEnabled then
     ClearJtiCache;
 end;
@@ -1062,8 +1183,13 @@ procedure TIAM4DJWTValidator.SetIatMaxAge(const AMaxAgeSeconds: Integer);
 begin
   if AMaxAgeSeconds < 0 then
     raise EIAM4DSecurityValidationException.Create('IAT max age must be >= 0');
-  FIatMaxAge := AMaxAgeSeconds;
-  ClearTokenCache;
+  FTokenCacheLock.BeginWrite;
+  try
+    FPolicy.IatMaxAge := AMaxAgeSeconds;
+    PolicyChanged;
+  finally
+    FTokenCacheLock.EndWrite;
+  end;
 end;
 
 procedure TIAM4DJWTValidator.ClearJtiCache;
@@ -1081,23 +1207,22 @@ end;
 
 procedure TIAM4DJWTValidator.CleanupExpiredJtiEntries;
 var
-  LKey: string;
+  LPair: TPair<string, TJtiEntry>;
   LExpiredKeys: TList<string>;
-  LExpiryTime: TDateTime;
-  LNow: TDateTime;
+  LKey: string;
+  LNowUTC: TDateTime;
+  LNowMs: Int64;
 begin
   if not Assigned(FJtiCache) then
     Exit;
 
-  LNow := GetUtcNow;
+  LNowUTC := GetUtcNow;
+  LNowMs := TIAM4DPlatformUtils.MonotonicMilliseconds;
   LExpiredKeys := TList<string>.Create;
   try
-    for LKey in FJtiCache.Keys do
-    begin
-      LExpiryTime := FJtiCache[LKey];
-      if LExpiryTime < LNow then
-        LExpiredKeys.Add(LKey);
-    end;
+    for LPair in FJtiCache do
+      if (LPair.Value.ExpiryUTC < LNowUTC) and (LPair.Value.KeepUntilMs < LNowMs) then
+        LExpiredKeys.Add(LPair.Key);
 
     for LKey in LExpiredKeys do
       FJtiCache.Remove(LKey);
@@ -1106,18 +1231,20 @@ begin
   end;
 end;
 
-function TIAM4DJWTValidator.TryRegisterJti(const AJti: string; AExpiryUTC: TDateTime): Boolean;
+function TIAM4DJWTValidator.TryRegisterJti(const APolicy: TPolicy; const AJti: string;
+  AExpiryUTC: TDateTime): Boolean;
 var
-  LNowUTC, LExpiryTime: TDateTime;
+  LEntry: TJtiEntry;
+  LNowMs: Int64;
 begin
   TMonitor.Enter(FJtiCacheLock);
   try
-    LNowUTC := GetUtcNow;
+    LNowMs := TIAM4DPlatformUtils.MonotonicMilliseconds;
 
-    if SecondsBetween(LNowUTC, FLastJtiCleanup) >= JTI_CLEANUP_INTERVAL_SECONDS then
+    if (LNowMs - FLastJtiCleanup) div 1000 >= JTI_CLEANUP_INTERVAL_SECONDS then
     begin
       CleanupExpiredJtiEntries;
-      FLastJtiCleanup := LNowUTC;
+      FLastJtiCleanup := LNowMs;
     end;
 
     if FJtiCache.ContainsKey(AJti) then
@@ -1134,10 +1261,9 @@ begin
     end;
 
     // Remembered while the token is still accepted (exp plus skew), and for at least the TTL
-    LExpiryTime := IncSecond(AExpiryUTC, FClockSkewSeconds);
-    if LExpiryTime < IncSecond(LNowUTC, FJtiCacheTTL) then
-      LExpiryTime := IncSecond(LNowUTC, FJtiCacheTTL);
-    FJtiCache.Add(AJti, LExpiryTime);
+    LEntry.ExpiryUTC := IncSecond(AExpiryUTC, APolicy.ClockSkewSeconds);
+    LEntry.KeepUntilMs := LNowMs + Int64(APolicy.JtiCacheTTL) * 1000;
+    FJtiCache.Add(AJti, LEntry);
     Result := True;
   finally
     TMonitor.Exit(FJtiCacheLock);
@@ -1157,31 +1283,35 @@ begin
   Result := THashSHA2.GetHashString(AToken, THashSHA2.TSHA2Version.SHA256);
 end;
 
-function TIAM4DJWTValidator.TryGetCachedToken(const AToken: string; out AClaims: TJSONObject): Boolean;
+function TIAM4DJWTValidator.TryGetCachedToken(const APolicy: TPolicy; const AToken: string;
+  out AClaims: TJSONObject): Boolean;
 var
   LEntry: TTokenCacheEntry;
   LNowUTC: TDateTime;
+  LNowMs: Int64;
   LKey: string;
 begin
   Result := False;
   AClaims := nil;
 
-  if not FTokenCacheEnabled or FJtiValidationEnabled then
+  if not APolicy.TokenCacheEnabled or APolicy.JtiValidationEnabled then
     Exit;
 
   if not Assigned(FTokenCache) then
     Exit;
 
   LNowUTC := GetUtcNow;
+  LNowMs := TIAM4DPlatformUtils.MonotonicMilliseconds;
 
-  // Hits need only the shared lock: entries are replaced or freed under the exclusive one
+  // Hits need only the shared lock: entries are replaced or freed under the exclusive one.
+  // Whatever is found was validated under the policy in force now, APolicy or a later one
   LKey := TokenCacheKey(AToken);
   FTokenCacheLock.BeginRead;
   try
-    if FTokenCache.TryGetValue(LKey, LEntry) and (LNowUTC < LEntry.ValidUntil) then
+    if FTokenCache.TryGetValue(LKey, LEntry) and (LNowUTC < LEntry.ValidUntil) and (LNowMs < LEntry.AgeLimitMs) then
     begin
       AClaims := LEntry.Claims.Clone as TJSONObject;
-      TInterlocked.Exchange(LEntry.LastUsedTicks, TThread.GetTickCount64);
+      TInterlocked.Exchange(LEntry.LastUsedMs, LNowMs);
       Result := True;
     end;
   finally
@@ -1189,14 +1319,15 @@ begin
   end;
 end;
 
-procedure TIAM4DJWTValidator.AddTokenToCache(const AToken: string; const AClaims: TJSONObject);
+procedure TIAM4DJWTValidator.AddTokenToCache(const APolicy: TPolicy; const AToken: string;
+  const AClaims: TJSONObject);
 var
   LKey: string;
   LEntry: TTokenCacheEntry;
-  LExpTimestamp, LIatTimestamp: Int64;
+  LExpTimestamp, LIatTimestamp, LNowMs: Int64;
   LNowUTC, LValidUntil, LAgeLimit: TDateTime;
 begin
-  if not FTokenCacheEnabled or FJtiValidationEnabled then
+  if not APolicy.TokenCacheEnabled or APolicy.JtiValidationEnabled then
     Exit;
 
   if not Assigned(FTokenCache) then
@@ -1210,20 +1341,18 @@ begin
     Exit; // Token without exp cannot be cached
 
   LNowUTC := GetUtcNow;
+  LNowMs := TIAM4DPlatformUtils.MonotonicMilliseconds;
 
   // A hit skips every check: the window ends before the token would fail one of them
-  LValidUntil := UnixToDateTime(LExpTimestamp) - (FTokenCachePreExpiryBuffer / SecsPerDay);
-  if FIatMaxAge > 0 then
+  LValidUntil := UnixToDateTime(LExpTimestamp) - (APolicy.TokenCachePreExpiryBuffer / SecsPerDay);
+  if APolicy.IatMaxAge > 0 then
   begin
     if not TryGetNumericDateClaim(AClaims, 'iat', LIatTimestamp) then
       Exit;
-    LAgeLimit := UnixToDateTime(LIatTimestamp + FIatMaxAge);
+    LAgeLimit := UnixToDateTime(LIatTimestamp + APolicy.IatMaxAge);
     if LAgeLimit < LValidUntil then
       LValidUntil := LAgeLimit;
   end;
-  LAgeLimit := IncSecond(LNowUTC, MAX_TOKEN_CACHE_ENTRY_AGE_SECONDS);
-  if LAgeLimit < LValidUntil then
-    LValidUntil := LAgeLimit;
   if LValidUntil <= LNowUTC then
     Exit;
 
@@ -1232,15 +1361,21 @@ begin
   try
     LEntry.Claims := AClaims.Clone as TJSONObject;
     LEntry.ValidUntil := LValidUntil;
-    LEntry.LastUsedTicks := TThread.GetTickCount64;
+    LEntry.AgeLimitMs := LNowMs + MAX_TOKEN_CACHE_ENTRY_AGE_SECONDS * 1000;
+    LEntry.LastUsedMs := LNowMs;
 
     FTokenCacheLock.BeginWrite;
     try
+      // A setter or ClearTokenCache ran during the validation: its verdict belongs to the
+      // policy before, and the cache holds only those of the current one
+      if APolicy.Generation <> FPolicy.Generation then
+        Exit;
+
       // Periodic cleanup (throttled)
-      if SecondsBetween(LNowUTC, FLastTokenCacheCleanup) >= FTokenCacheCleanupInterval then
+      if (LNowMs - FLastTokenCacheCleanup) div 1000 >= FTokenCacheCleanupInterval then
       begin
         CleanupExpiredTokens;
-        FLastTokenCacheCleanup := LNowUTC;
+        FLastTokenCacheCleanup := LNowMs;
       end;
 
       // Full: expired entries first, then an eighth of the least recently used in one scan
@@ -1248,7 +1383,7 @@ begin
       if (not FTokenCache.ContainsKey(LKey)) and (FTokenCache.Count >= FMaxTokenCacheEntries) then
       begin
         CleanupExpiredTokens;
-        FLastTokenCacheCleanup := LNowUTC;
+        FLastTokenCacheCleanup := LNowMs;
         if FTokenCache.Count >= FMaxTokenCacheEntries then
           EvictOldestTokens(FTokenCache.Count - FMaxTokenCacheEntries + 1 + FMaxTokenCacheEntries div 8);
       end;
@@ -1270,16 +1405,18 @@ var
   LPair: TPair<string, TTokenCacheEntry>;
   LKey: string;
   LNowUTC: TDateTime;
+  LNowMs: Int64;
 begin
   // Called ONLY inside write lock
   if not Assigned(FTokenCache) then
     Exit;
 
   LNowUTC := GetUtcNow;
+  LNowMs := TIAM4DPlatformUtils.MonotonicMilliseconds;
   LExpiredKeys := TList<string>.Create;
   try
     for LPair in FTokenCache do
-      if LNowUTC >= LPair.Value.ValidUntil then
+      if (LNowUTC >= LPair.Value.ValidUntil) or (LNowMs >= LPair.Value.AgeLimitMs) then
         LExpiredKeys.Add(LPair.Key);
 
     for LKey in LExpiredKeys do
@@ -1294,7 +1431,7 @@ var
   LPairs: TArray<TPair<string, TTokenCacheEntry>>;
   I: Integer;
 begin
-  // Called ONLY inside write lock: no reader updates LastUsedTicks meanwhile
+  // Called ONLY inside write lock: no reader updates LastUsedMs meanwhile
   if not Assigned(FTokenCache) or (FTokenCache.Count = 0) or (ACount <= 0) then
     Exit;
 
@@ -1302,9 +1439,9 @@ begin
   TArray.Sort<TPair<string, TTokenCacheEntry>>(LPairs, TComparer<TPair<string, TTokenCacheEntry>>.Construct(
     function(const A, B: TPair<string, TTokenCacheEntry>): Integer
     begin
-      if A.Value.LastUsedTicks < B.Value.LastUsedTicks then
+      if A.Value.LastUsedMs < B.Value.LastUsedMs then
         Result := -1
-      else if A.Value.LastUsedTicks > B.Value.LastUsedTicks then
+      else if A.Value.LastUsedMs > B.Value.LastUsedMs then
         Result := 1
       else
         Result := 0;
@@ -1315,43 +1452,61 @@ end;
 
 procedure TIAM4DJWTValidator.SetTokenCacheEnabled(const AValue: Boolean);
 begin
-  FTokenCacheEnabled := AValue;
-  if not AValue then
-    ClearTokenCache;
+  FTokenCacheLock.BeginWrite;
+  try
+    FPolicy.TokenCacheEnabled := AValue;
+    if not AValue then
+      PolicyChanged;
+  finally
+    FTokenCacheLock.EndWrite;
+  end;
 end;
 
 procedure TIAM4DJWTValidator.SetMaxTokenCacheEntries(const AValue: Integer);
 begin
   if AValue < 1 then
     raise EIAM4DSecurityValidationException.Create('Max token cache entries must be >= 1');
-  FMaxTokenCacheEntries := AValue;
+  FTokenCacheLock.BeginWrite;
+  try
+    FMaxTokenCacheEntries := AValue;
+  finally
+    FTokenCacheLock.EndWrite;
+  end;
 end;
 
 procedure TIAM4DJWTValidator.SetTokenCacheCleanupInterval(const AValue: Integer);
 begin
   if AValue < 1 then
     raise EIAM4DSecurityValidationException.Create('Token cache cleanup interval must be >= 1');
-  FTokenCacheCleanupInterval := AValue;
+  FTokenCacheLock.BeginWrite;
+  try
+    FTokenCacheCleanupInterval := AValue;
+  finally
+    FTokenCacheLock.EndWrite;
+  end;
 end;
 
 procedure TIAM4DJWTValidator.SetTokenCachePreExpiryBuffer(const AValue: Integer);
 begin
   if AValue < 0 then
     raise EIAM4DSecurityValidationException.Create('Token cache pre-expiry buffer must be >= 0');
-  FTokenCachePreExpiryBuffer := AValue;
-  ClearTokenCache;
+  FTokenCacheLock.BeginWrite;
+  try
+    FPolicy.TokenCachePreExpiryBuffer := AValue;
+    PolicyChanged;
+  finally
+    FTokenCacheLock.EndWrite;
+  end;
 end;
 
 procedure TIAM4DJWTValidator.ClearTokenCache;
 begin
-  if Assigned(FTokenCache) then
-  begin
-    FTokenCacheLock.BeginWrite;
-    try
-      FTokenCache.Clear;
-    finally
-      FTokenCacheLock.EndWrite;
-    end;
+  // New generation too: a validation that started before is not cached after the call
+  FTokenCacheLock.BeginWrite;
+  try
+    PolicyChanged;
+  finally
+    FTokenCacheLock.EndWrite;
   end;
 end;
 
@@ -1369,6 +1524,32 @@ function TIAM4DJWTValidator.SecureCompareAzp(const AAzp, AExpected: string): Boo
 begin
   // Use constant-time comparison to prevent timing attacks
   Result := SecureStringEquals(AAzp, AExpected);
+end;
+
+function ComputeOIDCTokenHash(const AAlg, AValue: string): string;
+var
+  LVersion: THashSHA2.TSHA2Version;
+  LHash: THashSHA2;
+  LBytes, LDigest: TBytes;
+begin
+  // Exact names: the hash follows the alg, a family it does not know is refused
+  if (Length(AAlg) <> 5) or not (AAlg.StartsWith('RS') or AAlg.StartsWith('PS') or AAlg.StartsWith('ES') or
+    AAlg.StartsWith('HS')) then
+    raise ENotSupportedException.CreateFmt('No token hash is defined for alg "%s"', [AAlg]);
+  if AAlg.EndsWith('256') then
+    LVersion := THashSHA2.TSHA2Version.SHA256
+  else if AAlg.EndsWith('384') then
+    LVersion := THashSHA2.TSHA2Version.SHA384
+  else if AAlg.EndsWith('512') then
+    LVersion := THashSHA2.TSHA2Version.SHA512
+  else
+    raise ENotSupportedException.CreateFmt('No token hash is defined for alg "%s"', [AAlg]);
+
+  LBytes := TEncoding.UTF8.GetBytes(AValue);
+  LHash := THashSHA2.Create(LVersion);
+  LHash.Update(LBytes);
+  LDigest := LHash.HashAsBytes;
+  Result := TNetEncoding.Base64URL.EncodeBytesToString(Copy(LDigest, 0, Length(LDigest) div 2));
 end;
 
 end.

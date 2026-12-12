@@ -3,7 +3,7 @@
   Unit Name  : Async.Core.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -262,7 +262,19 @@ type
     FState: TAsyncOperationState;
     procedure AddCancelHandler(const ACallback: TAsyncCoreCancelledCallback; ADispatchMode: TAsyncCallbackDispatchMode);
     procedure RunCancelHandler(const AHandler: TCancelHandler);
+    /// <summary>
+    ///   Finalization of the unit: the timer of the operation is dropped. Cancelled and the waiters released;
+    ///   no callback, cancellation handler or continuation runs, they are only released: the destructors of
+    ///   what they capture run here. False when the lock stays held for ALockWaitMs (a thread ended by the
+    ///   system at the exit of the host of a DLL).
+    /// </summary>
+    function Abandon(ALockWaitMs: Cardinal): Boolean;
   protected
+    /// <summary>
+    ///   Releases what the work of the operation captured, once it can no longer run.
+    /// </summary>
+    procedure ReleaseWork; virtual;
+
     // IAsyncOperation
     procedure Cancel;
     function IsCancellationRequested: Boolean;
@@ -632,6 +644,8 @@ type
     function ScheduleRetry: Boolean;
     procedure CancelWait;
     procedure Finish;
+  protected
+    procedure ReleaseWork; override;
   public
     constructor Create(const ATask: TAsyncCoreFunctionTask<T>; AMaxRetries: Integer; AInitialDelay: Cardinal;
       AStrategy: TBackoffStrategy; AMaxDelay: Cardinal; const AShouldRetry: TAsyncCoreRetryPredicate;
@@ -644,13 +658,15 @@ type
   TAsyncCore = class sealed
   private
     class var FOnUnhandledError: TAsyncCoreErrorCallback;
+    class var FThreadPool: TThreadPool;
     class procedure DispatchCallback(ADispatchMode: TAsyncCallbackDispatchMode; const ACallback: TAsyncCoreFinallyCallback); static;
     class function ReportUnhandledError(AException: Exception): Boolean; static;
     class function CloneException(ASource: Exception): Exception; static;
     class function RetryDelay(AStrategy: TBackoffStrategy; AInitialDelay, AMaxDelay: Cardinal; AAttempt: Integer): Cardinal; static;
     class procedure AddContinuation(const AOperation: IAsyncOperation; const AContinuation: TAsyncCoreFinallyCallback); static;
     class procedure RemoveContinuation(const AOperation: IAsyncOperation; const AContinuation: TAsyncCoreFinallyCallback); static;
-    class function ScheduleTimer(ADelayMs: Cardinal; const ACallback: TProc): Int64; static;
+    class function ScheduleTimer(ADelayMs: Cardinal; const ACallback: TProc;
+      AOperation: TAsyncOperationController = nil): Int64; static;
     class function CancelTimer(AId: Int64): Boolean; static;
     class procedure AddCancelHandler(const AOperation: IAsyncOperation; const AHandler: TAsyncCoreCancelledCallback); static;
     class procedure SetFaulted(AController: TAsyncOperationController; AException: Exception;
@@ -782,6 +798,10 @@ type
     ///   delay. Cancel during the delay disposes the timer and ends the operation as Cancelled at once, without raising
     ///   exceptions; the callbacks run on a pool thread. During an attempt cancellation is cooperative, as for Run.</para>
     ///   <para>If all retries fail, raises the last exception encountered.</para>
+    ///   <para>Waiting for the next attempt when the unit is finalized: the operation ends as Cancelled and its
+    ///   waiters are released; no callback runs. After the finalization (a task still running when the program
+    ///   ends) no wait can be scheduled: a failed attempt that would be retried ends the operation as Faulted
+    ///   with its exception. The same when the wait cannot be scheduled (no thread or memory for the timer).</para>
     /// </remarks>
     class function RunWithRetry<T>(
       ATask: TAsyncCoreFunctionTask<T>;
@@ -827,6 +847,10 @@ type
     ///   <para>Cancel disposes the timer and ends the delay as Cancelled (at once while the timer is pending), without
     ///   raising exceptions; the callbacks run on a pool thread. A Cancel that comes before the delay has completed always wins.</para>
     ///   <para>Useful for testing, throttling, or introducing delays in task chains.</para>
+    ///   <para>Pending when the unit is finalized: the delay ends as Cancelled and its waiters are released; no
+    ///   callback runs, not even in a DLL being unloaded.</para>
+    ///   <para>After the finalization of the unit (a task still running when the program ends) no timer exists:
+    ///   the operation is returned already Cancelled, without waiting.</para>
     /// </remarks>
     class function Delay(AMilliseconds: Cardinal;
       ADispatchMode: TAsyncCallbackDispatchMode = TAsyncCallbackDispatchMode.dmSynchronize): IAsyncOperation; static;
@@ -866,6 +890,11 @@ type
     class function PendingTimerCount: Integer; static;
 
     /// <summary>
+    ///   Random 64-bit value for retry jitter: thread-safe, seeded per process, independent of RandSeed. Not cryptographic.
+    /// </summary>
+    class function JitterRandom: UInt64; static;
+
+    /// <summary>
     ///   Registers how to copy exceptions of AClass (and descendants) when they are re-raised.
     /// </summary>
     /// <param name="AClass">Exception class handled by the cloner.</param>
@@ -887,6 +916,29 @@ type
     ///   <para>Runs on the thread of the callback: a pool thread for dmInline.</para>
     /// </remarks>
     class property OnUnhandledError: TAsyncCoreErrorCallback read FOnUnhandledError write FOnUnhandledError;
+
+    /// <summary>
+    ///   Runs AProc as a task on ThreadPool, or on TThreadPool.Default when it is nil. Every task of the library
+    ///   (Async.Core and IAMClient4D) starts here.
+    /// </summary>
+    class function RunTask(const AProc: TProc): ITask; static;
+
+    /// <summary>
+    ///   Pool of the tasks of the library; nil (default) = TThreadPool.Default.
+    /// </summary>
+    /// <remarks>
+    ///   <para>For a DLL: when a DLL is unloaded the RTL cannot wait for the threads of the default pool and ends
+    ///   them with TerminateThread, leaving their objects behind. A pool of the host is freed before FreeLibrary,
+    ///   and TThreadPool.Destroy waits for its threads.</para>
+    ///   <para>Operations still waiting for a timer when the unit is finalized (Delay, the wait of RunWithRetry,
+    ///   the timeout token) are abandoned: their callbacks never run, but they are released there, with the task
+    ///   of RunWithRetry. The destructors of the objects they capture run in the finalization, in a DLL under the
+    ///   loader lock: such a destructor must not wait for another thread.</para>
+    ///   <para>Set it at startup, before any operation; set it back to nil only when every operation has ended
+    ///   (clients freed, PendingTimerCount = 0), then free the pool. A task still queued when the pool is freed
+    ///   never runs: its operation would never complete. The library never frees the pool.</para>
+    /// </remarks>
+    class property ThreadPool: TThreadPool read FThreadPool write FThreadPool;
   end;
 
 implementation
@@ -913,6 +965,8 @@ type
       Id: Int64;
       Due: Int64;
       Callback: TProc;
+      // Abandoned when the queue stops (Delay, RunWithRetry), or nil; kept alive by Callback
+      Operation: TAsyncOperationController;
     end;
 
     TTimerThread = class(TThread)
@@ -925,6 +979,13 @@ type
     end;
   private const
     NEVER = High(Int64);
+    // DLL: the longest wait for the timer thread to enter Run, and to leave it
+    DLL_THREAD_WAIT_MS = 1000;
+    // Stop: the longest wait for its lock, and for all the operations to abandon
+    STOP_LOCK_WAIT_MS = 1000;
+    // Stop: the wait for the lock of an operation once STOP_LOCK_WAIT_MS is spent (owners alive
+    // release it at once)
+    ABANDON_MIN_WAIT_MS = 100;
   private
     FLock: TCriticalSection;
     FWakeUp: TEvent;
@@ -932,6 +993,10 @@ type
     FClock: TStopwatch;
     FLastId: Int64;
     FThread: TTimerThread;
+    // Set when the thread is about to enter Run
+    FRunStarted: TEvent;
+    // Set when Run has returned: its locals are released. In a DLL the thread then waits to be ended
+    FRunEnded: TEvent;
     FShutdown: Boolean;
     procedure Run;
   public
@@ -939,16 +1004,28 @@ type
     destructor Destroy; override;
 
     /// <summary>
-    ///   Runs ACallback on a pool thread after ADelayMs (INFINITE: never). Returns the timer ID.
+    ///   Runs ACallback on a pool thread after ADelayMs (INFINITE: never). Returns the timer ID, 0 once stopped.
+    ///   AOperation, held by ACallback, is abandoned if the queue stops before the timer fires.
     /// </summary>
-    function Schedule(ADelayMs: Cardinal; const ACallback: TProc): Int64;
+    function Schedule(ADelayMs: Cardinal; const ACallback: TProc; AOperation: TAsyncOperationController): Int64;
 
     /// <summary>
-    ///   Disposes a timer and releases its callback. False if it already fired or was cancelled.
+    ///   Disposes a timer and hands its callback out, for the caller to release. False if it already
+    ///   fired or was cancelled.
     /// </summary>
-    function Cancel(AId: Int64): Boolean;
+    function Cancel(AId: Int64; out ACallback: TProc): Boolean;
 
     function Count: Integer;
+
+    /// <summary>
+    ///   Ends the timer thread and drops the pending timers, abandoning their operations; no timer is
+    ///   accepted afterwards. Destroy calls it.
+    /// </summary>
+    /// <remarks>
+    ///   False when the lock of the queue stays held (a thread ended by the system inside it, at the exit
+    ///   of the host of a DLL): the queue must then be left allocated, its timers untouched.
+    /// </remarks>
+    function Stop: Boolean;
   end;
 
   ICancellationLink = interface
@@ -976,13 +1053,91 @@ type
 {$IFDEF MSWINDOWS}
 function AsyncTerminateThread(AThread: THandle; AExitCode: Cardinal): LongBool; stdcall;
   external 'kernel32.dll' name 'TerminateThread';
+function AsyncWaitForMultipleObjects(ACount: Cardinal; AHandles: Pointer; AWaitAll: LongBool;
+  AMilliseconds: Cardinal): Cardinal; stdcall; external 'kernel32.dll' name 'WaitForMultipleObjects';
 {$ENDIF}
 
+const
+  // Longer than the longest stay inside the gate (the first timer of a DLL: DLL_THREAD_WAIT_MS)
+  GATE_DRAIN_WAIT_MS = 3000;
+
 var
+  // Owned by the unit and freed by its finalization alone, once no thread is inside the gate
   GClonerLock: TCriticalSection;
   GCloners: TDictionary<TClass, TAsyncExceptionCloner>;
   GJitterState: Int64;
   GTimers: TAsyncTimerQueue;
+  // Gate of the three objects above, open from the initialization to the finalization: GATE_OPEN plus
+  // the threads inside. Static memory: valid for a thread that outlives the unit, such as a pool task
+  // still running when the program ends (the RTL waits for it later). Same logic as TIAM4DUnitGate
+  // (IAMClient4D.Common.UnitGate), kept here so that the unit depends only on the RTL
+  GGateState: Integer;
+
+const
+  GATE_OPEN = Integer($40000000);
+
+procedure OpenGlobals;
+begin
+  TInterlocked.Exchange(GGateState, GATE_OPEN);
+end;
+
+// False when the unit is not initialized or is finalized: the caller takes its path without the globals.
+// No user code may run before LeaveGlobals: the finalization waits for it
+function EnterGlobals: Boolean;
+var
+  LValue: Integer;
+begin
+  repeat
+    LValue := TInterlocked.CompareExchange(GGateState, 0, 0);
+    if LValue and GATE_OPEN = 0 then
+      Exit(False);
+  until TInterlocked.CompareExchange(GGateState, LValue + 1, LValue) = LValue;
+  Result := True;
+end;
+
+procedure LeaveGlobals;
+begin
+  TInterlocked.Decrement(GGateState);
+end;
+
+// Closes the gate and waits for the threads inside, at most AMaxWaitMs: False if one does not leave
+function CloseGlobals(AMaxWaitMs: Cardinal): Boolean;
+var
+  LValue: Integer;
+  LStopwatch: TStopwatch;
+begin
+  repeat
+    LValue := TInterlocked.CompareExchange(GGateState, 0, 0);
+    if LValue and GATE_OPEN = 0 then
+      Break;
+  until TInterlocked.CompareExchange(GGateState, LValue and not GATE_OPEN, LValue) = LValue;
+
+  LStopwatch := TStopwatch.StartNew;
+  while TInterlocked.CompareExchange(GGateState, 0, 0) <> 0 do
+  begin
+    if LStopwatch.ElapsedMilliseconds >= AMaxWaitMs then
+      Exit(False);
+    TThread.Sleep(1);
+  end;
+  Result := True;
+end;
+
+// Takes ALock unless it stays held for AWaitMs: its owner may be a thread the system has ended (exit of
+// the host of a DLL). Entering it would never return, or make the system end the process there,
+// skipping the rest of the finalization
+function AcquireWithin(ALock: TCriticalSection; AWaitMs: Cardinal): Boolean;
+var
+  LStopwatch: TStopwatch;
+begin
+  LStopwatch := TStopwatch.StartNew;
+  while not ALock.TryEnter do
+  begin
+    if LStopwatch.ElapsedMilliseconds >= AWaitMs then
+      Exit(False);
+    TThread.Sleep(1);
+  end;
+  Result := True;
+end;
 
 {$IFOPT Q+}{$DEFINE ASYNC_CORE_Q_ON}{$Q-}{$ENDIF}
 {$IFOPT R+}{$DEFINE ASYNC_CORE_R_ON}{$R-}{$ENDIF}
@@ -1009,7 +1164,20 @@ end;
 procedure TAsyncTimerQueue.TTimerThread.Execute;
 begin
   NameThreadForDebugging('Async.Core timer');
-  FQueue.Run;
+  FQueue.FRunStarted.SetEvent;
+  try
+    FQueue.Run;
+  finally
+    FQueue.FRunEnded.SetEvent;
+{$IFDEF MSWINDOWS}
+    // DLL unload: the destructor of the queue ends this thread, which waits for it here, with no lock.
+    // On its way out the thread uses the heap of the process: ended there it would leave that heap
+    // locked for ever, and the unload would never return
+    if IsLibrary then
+      while True do
+        TThread.Sleep(MaxInt);
+{$ENDIF}
+  end;
 end;
 
 { TAsyncTimerQueue }
@@ -1019,38 +1187,89 @@ begin
   inherited Create;
   FLock := TCriticalSection.Create;
   FWakeUp := TEvent.Create(nil, False, False, '');
+  FRunStarted := TEvent.Create(nil, True, False, '');
+  FRunEnded := TEvent.Create(nil, True, False, '');
   FEntries := TList<TEntry>.Create;
   FClock := TStopwatch.StartNew;
 end;
 
 destructor TAsyncTimerQueue.Destroy;
 begin
-  FLock.Acquire;
+  Stop;
+  FEntries.Free;
+  FRunEnded.Free;
+  FRunStarted.Free;
+  FWakeUp.Free;
+  FLock.Free;
+  inherited;
+end;
+
+function TAsyncTimerQueue.Stop: Boolean;
+var
+{$IFDEF MSWINDOWS}
+  LHandles: array[0..1] of THandle;
+{$ENDIF}
+  LLocked: Boolean;
+  LEntries: TArray<TEntry>;
+  LStopwatch: TStopwatch;
+  I: Integer;
+begin
+  LLocked := AcquireWithin(FLock, STOP_LOCK_WAIT_MS);
   try
+    // Without the lock too: its owner will never read it again
     FShutdown := True;
   finally
-    FLock.Release;
+    if LLocked then
+      FLock.Release;
   end;
   FWakeUp.SetEvent;
 
   if Assigned(FThread) then
   begin
 {$IFDEF MSWINDOWS}
-    // DLL unload: no thread can end while the loader lock is held (the RTL thread pool does the same)
+    // DLL unload: no thread can end while the loader lock is held (the RTL thread pool does the same).
+    // First Run returns (bounded wait) and the thread stops in a wait: terminated inside Run it would
+    // leave its memory behind, and whatever lock it holds locked.
+    // The wait ends also when the thread does: at the exit of a process that never unloaded the DLL
+    // the system is ending it (its handle may be signaled a moment later) and Run will never return
     if IsLibrary then
+    begin
+      LHandles[0] := FRunEnded.Handle;
+      LHandles[1] := FThread.Handle;
+      AsyncWaitForMultipleObjects(Length(LHandles), @LHandles[0], False, DLL_THREAD_WAIT_MS);
       AsyncTerminateThread(FThread.Handle, 0);
+      // Ended before it has started (loader lock held since its creation): TThread.Destroy would wait
+      // for its start for ever. The thread object is left behind
+      if FRunStarted.WaitFor(0) <> wrSignaled then
+        FThread := nil;
+    end;
 {$ENDIF}
-    FThread.Free; // waits for the thread
+    FreeAndNil(FThread); // waits for the thread
   end;
 
-  // Pending timers never fire: their callbacks, and the operations they hold, are released
-  FEntries.Free;
-  FWakeUp.Free;
-  FLock.Free;
-  inherited;
+  // The list may be half changed by the owner of the lock
+  if not LLocked or not AcquireWithin(FLock, STOP_LOCK_WAIT_MS) then
+    Exit(False);
+  try
+    LEntries := FEntries.ToArray;
+    FEntries.Clear;
+  finally
+    FLock.Release;
+  end;
+
+  // Pending timers never fire: a task waiting for their operations without a timeout would keep the
+  // program from ending. Then their callbacks, and the operations they hold, are released. Each
+  // operation gets ABANDON_MIN_WAIT_MS at least: only an owner ended by the system holds its lock longer
+  LStopwatch := TStopwatch.StartNew;
+  for I := 0 to High(LEntries) do
+    if Assigned(LEntries[I].Operation) then
+      LEntries[I].Operation.Abandon(Cardinal(Max(Int64(ABANDON_MIN_WAIT_MS),
+        STOP_LOCK_WAIT_MS - LStopwatch.ElapsedMilliseconds)));
+  Result := True;
 end;
 
-function TAsyncTimerQueue.Schedule(ADelayMs: Cardinal; const ACallback: TProc): Int64;
+function TAsyncTimerQueue.Schedule(ADelayMs: Cardinal; const ACallback: TProc;
+  AOperation: TAsyncOperationController): Int64;
 var
   LEntry: TEntry;
   LLow, LHigh, LMid: Integer;
@@ -1062,11 +1281,21 @@ begin
 
     // Started with the first timer: no thread for applications that never use one
     if not Assigned(FThread) then
+    begin
       FThread := TTimerThread.Create(Self);
+{$IFDEF MSWINDOWS}
+      // DLL: an unload must find the thread in Run. One that has not started yet cannot leave Run: the
+      // unload would wait DLL_THREAD_WAIT_MS for it, then leave the thread object behind.
+      // Bounded: with the loader lock held by the caller (initialization of the DLL) the thread cannot start
+      if IsLibrary then
+        FRunStarted.WaitFor(DLL_THREAD_WAIT_MS);
+{$ENDIF}
+    end;
 
     Inc(FLastId);
     LEntry.Id := FLastId;
     LEntry.Callback := ACallback;
+    LEntry.Operation := AOperation;
     if ADelayMs = INFINITE then
       LEntry.Due := NEVER
     else
@@ -1094,12 +1323,12 @@ begin
   end;
 end;
 
-function TAsyncTimerQueue.Cancel(AId: Int64): Boolean;
+function TAsyncTimerQueue.Cancel(AId: Int64; out ACallback: TProc): Boolean;
 var
   I: Integer;
-  LCallback: TProc;
 begin
   Result := False;
+  ACallback := nil;
   if AId = 0 then
     Exit;
 
@@ -1108,8 +1337,8 @@ begin
     for I := FEntries.Count - 1 downto 0 do
       if FEntries[I].Id = AId then
       begin
-        // Released outside the lock: it may free the operation it holds
-        LCallback := FEntries[I].Callback;
+        // Released by the caller, outside every lock: it may free the operation it holds
+        ACallback := FEntries[I].Callback;
         FEntries.Delete(I);
         Result := True;
         Break;
@@ -1166,7 +1395,7 @@ begin
     for I := 0 to LCount - 1 do
     begin
       try
-        TTask.Run(LFired[I]);
+        TAsyncCore.RunTask(LFired[I]);
       except
         // The thread must survive (e.g. out of memory): the operation of this timer stays pending
       end;
@@ -1573,6 +1802,45 @@ begin
     TAsyncCore.DispatchCallback(TAsyncCallbackDispatchMode.dmInline, LCallback);
 end;
 
+function TAsyncOperationController.Abandon(ALockWaitMs: Cardinal): Boolean;
+var
+  LCallbacks: TArray<TAsyncCoreFinallyCallback>;
+  LContinuations: TArray<TAsyncCoreFinallyCallback>;
+  LHandlers: TArray<TCancelHandler>;
+begin
+  if not AcquireWithin(FCriticalSection, ALockWaitMs) then
+    Exit(False);
+  try
+    // Already final: whoever completed it signals it
+    Result := not IsFinal(FState);
+    if Result then
+    begin
+      FState := TAsyncOperationState.Cancelled;
+      FSignalled := True;
+      // Released outside the lock, never run: user code must not run in a finalization, nor under the
+      // loader lock of a DLL being unloaded. Their release still runs the destructors of what they capture
+      LCallbacks := FCompletionCallbacks.ToArray;
+      FCompletionCallbacks.Clear;
+      LContinuations := FContinuations.ToArray;
+      FContinuations.Clear;
+      LHandlers := FCancelHandlers.ToArray;
+      FCancelHandlers.Clear;
+    end;
+  finally
+    FCriticalSection.Release;
+  end;
+
+  if Result then
+  begin
+    FCompletionEvent.SetEvent;
+    ReleaseWork;
+  end;
+end;
+
+procedure TAsyncOperationController.ReleaseWork;
+begin
+end;
+
 procedure TAsyncOperationController.DispatchException(const ACallback: TAsyncCoreErrorCallback);
 var
   LOwner: IAsyncOperation;
@@ -1654,6 +1922,18 @@ end;
 
 { TAsyncCore }
 
+class function TAsyncCore.RunTask(const AProc: TProc): ITask;
+var
+  LPool: TThreadPool;
+begin
+  // Read once. Not TTask.Run(AProc, nil): that takes the pool of the calling task, not the default one
+  LPool := FThreadPool;
+  if Assigned(LPool) then
+    Result := TTask.Run(AProc, LPool)
+  else
+    Result := TTask.Run(AProc);
+end;
+
 class procedure TAsyncCore.DispatchCallback(ADispatchMode: TAsyncCallbackDispatchMode; const ACallback: TAsyncCoreFinallyCallback);
 var
   LGuarded: TThreadProcedure;
@@ -1707,14 +1987,32 @@ begin
     TAsyncOperationController(LObject).RemoveCompletionInline(AContinuation);
 end;
 
-class function TAsyncCore.ScheduleTimer(ADelayMs: Cardinal; const ACallback: TProc): Int64;
+// 0 once the unit is finalized: the timer will never fire. AOperation (held by ACallback) is abandoned
+// if the unit is finalized while the timer is pending
+class function TAsyncCore.ScheduleTimer(ADelayMs: Cardinal; const ACallback: TProc;
+  AOperation: TAsyncOperationController): Int64;
 begin
-  Result := GTimers.Schedule(ADelayMs, ACallback);
+  if not EnterGlobals then
+    Exit(0);
+  try
+    Result := GTimers.Schedule(ADelayMs, ACallback, AOperation);
+  finally
+    LeaveGlobals;
+  end;
 end;
 
+// False once the unit is finalized: its pending timers were dropped, none is left to dispose
 class function TAsyncCore.CancelTimer(AId: Int64): Boolean;
+var
+  LCallback: TProc; // released on return, outside the gate
 begin
-  Result := GTimers.Cancel(AId);
+  if (AId = 0) or not EnterGlobals then
+    Exit(False);
+  try
+    Result := GTimers.Cancel(AId, LCallback);
+  finally
+    LeaveGlobals;
+  end;
 end;
 
 class procedure TAsyncCore.AddCancelHandler(const AOperation: IAsyncOperation; const AHandler: TAsyncCoreCancelledCallback);
@@ -1751,13 +2049,19 @@ begin
     Exit(nil);
 
   LCloner := nil;
-  GClonerLock.Acquire;
+  // Unit finalized: no cloner is left, the copy keeps class and message
+  if EnterGlobals then
   try
-    LClass := ASource.ClassType;
-    while Assigned(LClass) and not GCloners.TryGetValue(LClass, LCloner) do
-      LClass := LClass.ClassParent;
+    GClonerLock.Acquire;
+    try
+      LClass := ASource.ClassType;
+      while Assigned(LClass) and not GCloners.TryGetValue(LClass, LCloner) do
+        LClass := LClass.ClassParent;
+    finally
+      GClonerLock.Release;
+    end;
   finally
-    GClonerLock.Release;
+    LeaveGlobals;
   end;
 
   Result := nil;
@@ -1777,15 +2081,25 @@ begin
 end;
 
 class procedure TAsyncCore.RegisterExceptionCloner(AClass: ExceptClass; const ACloner: TAsyncExceptionCloner);
+var
+  LReplaced: TAsyncExceptionCloner; // released on return, outside the gate
 begin
-  GClonerLock.Acquire;
+  // Unit finalized: nothing to register in
+  if not EnterGlobals then
+    Exit;
   try
-    if Assigned(ACloner) then
-      GCloners.AddOrSetValue(AClass, ACloner)
-    else
-      GCloners.Remove(AClass);
+    GClonerLock.Acquire;
+    try
+      GCloners.TryGetValue(AClass, LReplaced);
+      if Assigned(ACloner) then
+        GCloners.AddOrSetValue(AClass, ACloner)
+      else
+        GCloners.Remove(AClass);
+    finally
+      GClonerLock.Release;
+    end;
   finally
-    GClonerLock.Release;
+    LeaveGlobals;
   end;
 end;
 
@@ -1822,7 +2136,7 @@ begin
   // Captured by the task: keeps the controller alive until the task has finished
   LOperation := LController;
 
-  TTask.Run(
+  TAsyncCore.RunTask(
     procedure
     var
       LTaskResult: T;
@@ -1901,7 +2215,7 @@ begin
     procedure
     begin
       // Not on the completing thread: it may be the main thread inside Cancel or a destructor
-      TTask.Run(
+      TAsyncCore.RunTask(
         procedure
         var
           LFollower: TAsyncOperationController<T>;
@@ -2204,7 +2518,7 @@ begin
       case AOperation.State of
         TAsyncOperationState.Completed:
           // The continuation may be slow: not on the completing thread
-          TTask.Run(
+          TAsyncCore.RunTask(
             procedure
             var
               LValue: T;
@@ -2429,7 +2743,7 @@ end;
 procedure TAsyncRetryOperation<T>.Start;
 begin
   OnCancelledInline(CancelHandler());
-  TTask.Run(AttemptProc());
+  TAsyncCore.RunTask(AttemptProc());
 end;
 
 procedure TAsyncRetryOperation<T>.RunAttempt;
@@ -2438,6 +2752,7 @@ var
   LValue: T;
   LState: TAsyncOperationState;
   LError: Exception;
+  LScheduled: Boolean;
 begin
   LValue := Default(T);
   LError := nil;
@@ -2460,7 +2775,11 @@ begin
           if IsCancellationRequested then
             LState := TAsyncOperationState.Cancelled
           else if (FAttempt < FMaxRetries) and (not Assigned(FShouldRetry) or FShouldRetry(E)) then
-            LState := TAsyncOperationState.Running // retried after the delay
+          begin
+            // Retried after the delay; kept in case no delay can be scheduled
+            LError := Exception(AcquireExceptionObject);
+            LState := TAsyncOperationState.Running;
+          end
           else
           begin
             LError := Exception(AcquireExceptionObject);
@@ -2481,9 +2800,26 @@ begin
 
   if LState = TAsyncOperationState.Running then
   begin
-    if ScheduleRetry then
+    try
+      LScheduled := ScheduleRetry;
+    except
+      // No timer thread or no memory: as a timer that cannot be scheduled
+      LScheduled := False;
+    end;
+    if LScheduled then
+    begin
+      LError.Free;
       Exit; // the timer runs the next attempt
-    LState := TAsyncOperationState.Cancelled;
+    end;
+    // A Cancel that came first wins; otherwise the unit is finalized or the timer could not be
+    // created: the error of the attempt ends it
+    if IsCancellationRequested then
+    begin
+      FreeAndNil(LError);
+      LState := TAsyncOperationState.Cancelled;
+    end
+    else
+      LState := TAsyncOperationState.Faulted;
   end;
 
   case LState of
@@ -2497,7 +2833,8 @@ begin
   Finish;
 end;
 
-// False if a Cancel came first: then no timer is scheduled
+// False if a Cancel came first or the unit is finalized: then no timer is scheduled. Raises when the
+// timer cannot be created (thread or memory): nothing is scheduled then either
 function TAsyncRetryOperation<T>.ScheduleRetry: Boolean;
 var
   LDelay: Cardinal;
@@ -2511,7 +2848,10 @@ begin
     // Under the lock of CancelWait: either Cancel finds the timer or it is not scheduled
     Result := not IsCancellationRequested;
     if Result then
-      FTimer := TAsyncCore.ScheduleTimer(LDelay, LAttempt);
+    begin
+      FTimer := TAsyncCore.ScheduleTimer(LDelay, LAttempt, Self);
+      Result := FTimer <> 0;
+    end;
   finally
     FCriticalSection.Release;
   end;
@@ -2532,15 +2872,20 @@ begin
   // A timer that already fired is not found: its attempt sees the cancellation.
   // Otherwise cancelled at once; the callbacks run on a pool thread, never inside Cancel
   if TAsyncCore.CancelTimer(LTimer) and TryComplete(TAsyncOperationState.Cancelled) then
-    TTask.Run(FinishProc());
+    TAsyncCore.RunTask(FinishProc());
 end;
 
 procedure TAsyncRetryOperation<T>.Finish;
 begin
-  // Released at once, as Run does: the task may reference the operation
+  ReleaseWork;
+  SignalCompletion;
+end;
+
+// Released at once, as Run does: the task may reference the operation. No attempt is running
+procedure TAsyncRetryOperation<T>.ReleaseWork;
+begin
   FTask := nil;
   FShouldRetry := nil;
-  SignalCompletion;
 end;
 
 class function TAsyncCore.RunWithRetry<T>(
@@ -2652,8 +2997,8 @@ begin
     procedure
     begin
       // Cancelled at once; the callbacks run on a pool thread, never inside Cancel
-      if GTimers.Cancel(ATimer) and AController.TryComplete(TAsyncOperationState.Cancelled) then
-        TTask.Run(SignalLater(AController));
+      if TAsyncCore.CancelTimer(ATimer) and AController.TryComplete(TAsyncOperationState.Cancelled) then
+        TAsyncCore.RunTask(SignalLater(AController));
     end;
 end;
 
@@ -2667,7 +3012,14 @@ begin
   LController.SetRunning;
 
   // The timer holds the operation until it fires or is cancelled; no thread waits
-  LTimer := GTimers.Schedule(AMilliseconds, DelayFired(Result));
+  LTimer := ScheduleTimer(AMilliseconds, DelayFired(Result), LController);
+  if LTimer = 0 then
+  begin
+    // Unit finalized: the delay would never end
+    if LController.TryComplete(TAsyncOperationState.Cancelled) then
+      LController.SignalCompletion;
+    Exit;
+  end;
   LController.OnCancelledInline(DelayCancelled(LController, LTimer));
 end;
 
@@ -2692,7 +3044,18 @@ end;
 
 class function TAsyncCore.PendingTimerCount: Integer;
 begin
-  Result := GTimers.Count;
+  if not EnterGlobals then
+    Exit(0);
+  try
+    Result := GTimers.Count;
+  finally
+    LeaveGlobals;
+  end;
+end;
+
+class function TAsyncCore.JitterRandom: UInt64;
+begin
+  Result := NextRandom;
 end;
 
 { EAsyncCancelException }
@@ -2714,10 +3077,20 @@ initialization
   GCloners := TDictionary<TClass, TAsyncExceptionCloner>.Create;
   GJitterState := TStopwatch.GetTimeStamp;
   GTimers := TAsyncTimerQueue.Create;
+  OpenGlobals;
 
 finalization
-  GTimers.Free;
-  GCloners.Free;
-  GClonerLock.Free;
+  // A thread that comes later finds the gate closed; one that does not leave it keeps the globals,
+  // but the timer thread ends all the same: it must not outlive the unit. A queue whose lock stays
+  // held is left allocated
+  if CloseGlobals(GATE_DRAIN_WAIT_MS) then
+  begin
+    if GTimers.Stop then
+      FreeAndNil(GTimers);
+    FreeAndNil(GCloners);
+    FreeAndNil(GClonerLock);
+  end
+  else
+    GTimers.Stop;
 
 end.

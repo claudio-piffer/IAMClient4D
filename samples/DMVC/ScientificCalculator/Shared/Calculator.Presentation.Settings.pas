@@ -14,7 +14,7 @@ type
     Issuer: string;
     /// <summary>Client whose roles the API checks (IAM4D_AUDIENCE).</summary>
     Audience: string;
-    /// <summary>Accept a self-signed Keycloak certificate (IAM4D_ALLOW_SELF_SIGNED).</summary>
+    /// <summary>Accept a self-signed Keycloak certificate (IAM4D_ALLOW_SELF_SIGNED, default false).</summary>
     AllowSelfSigned: Boolean;
     /// <summary>Allowed CORS origins, comma separated (CALC_CORS_ORIGINS).</summary>
     CorsOrigins: string;
@@ -67,7 +67,7 @@ class function TCalculatorSettings.Load(const APortKey: string; const ADefaultPo
 begin
   Result.Issuer := dotEnv.Env('IAM4D_ISSUER', DEFAULT_ISSUER).TrimRight(['/']);
   Result.Audience := dotEnv.Env('IAM4D_AUDIENCE', DEFAULT_AUDIENCE);
-  Result.AllowSelfSigned := dotEnv.Env('IAM4D_ALLOW_SELF_SIGNED', True);
+  Result.AllowSelfSigned := dotEnv.Env('IAM4D_ALLOW_SELF_SIGNED', False);
   Result.CorsOrigins := dotEnv.Env('CALC_CORS_ORIGINS', '*');
   Result.Port := dotEnv.Env(APortKey, ADefaultPort);
 end;

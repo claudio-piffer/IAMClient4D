@@ -1,7 +1,7 @@
 unit Calculator.Presentation.Requests;
 
 { Presentation layer, shared by both servers: request bodies read by hand.
-  DMVC 3.5.0-rc10 cannot bind a JSON array of integers (or of integers and
+  DMVC 3.5.0 cannot bind a JSON array of integers (or of integers and
   decimals) to a TArray<Double> property, so the statistics body is parsed
   here; malformed input is a 400. }
 

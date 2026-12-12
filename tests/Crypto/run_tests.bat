@@ -6,7 +6,8 @@ rem   Default: the folders among C:\OpenSSL3-<platform> and C:\OpenSSL4-<platfor
 rem   (TaurusTLS run skipped when none does). A folder set in OPENSSL_DIRS must exist.
 rem Linux64 runs through WSL with the distribution OpenSSL; without WSL it only builds.
 rem Set RSVARS to the rsvars.bat of a different RAD Studio installation.
-rem Set TAURUSTLS_SOURCE when TaurusTLS\Source is not under src\Lib (e.g. git worktrees).
+rem Set TAURUSTLS_SOURCE to another TaurusTLS Source folder (default src\Lib\TaurusTLS\Source of the repository, the submodule);
+rem set TMSDir to another TMS Cryptography Pack folder (default src\Lib\TMS of the repository).
 setlocal
 set "TEST_PLATFORM=%~1"
 if "%TEST_PLATFORM%"=="" set "TEST_PLATFORM=Win64"
@@ -39,6 +40,8 @@ if /i "%TEST_PLATFORM%"=="Linux64" goto :linux
 
 call :run "%TEST_BIN%\LockBox3\%TEST_PLATFORM%\Debug\IAM4DCryptoTest.exe"
 call :run "%TEST_BIN%\TMS\%TEST_PLATFORM%\Debug\IAM4DCryptoTest.exe"
+rem TaurusTLS with OpenSSL never loaded: only the check of TIAM4DOpenSSL after the finalization
+call :run "%TEST_BIN%\TaurusTLS\%TEST_PLATFORM%\Debug\IAM4DCryptoTest.exe" --unloaded
 if "%OPENSSL_DIRS%"=="" (
   echo.
   echo TaurusTLS %TEST_PLATFORM%: no OpenSSL folder found ^(set OPENSSL_DIRS^), run skipped
@@ -57,10 +60,17 @@ for %%P in (LockBox3 TMS TaurusTLS) do (
   echo.
   echo --- %%P Linux64
   pushd "%TEST_BIN%\%%P\Linux64\Debug"
+  rem wsl.exe returns -1 when it cannot start the test: "if errorlevel 1" alone would miss it
   wsl.exe -- ./IAM4DCryptoTest
-  if errorlevel 1 set TEST_FAILED=1
+  if errorlevel 1 (set TEST_FAILED=1) else if not errorlevel 0 set TEST_FAILED=1
   popd
 )
+echo.
+echo --- TaurusTLS Linux64 --unloaded
+pushd "%TEST_BIN%\TaurusTLS\Linux64\Debug"
+wsl.exe -- ./IAM4DCryptoTest --unloaded
+if errorlevel 1 (set TEST_FAILED=1) else if not errorlevel 0 set TEST_FAILED=1
+popd
 goto :summary
 
 :add_openssl_dir

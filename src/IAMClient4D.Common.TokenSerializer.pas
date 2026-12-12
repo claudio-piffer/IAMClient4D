@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Common.TokenSerializer.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -41,6 +41,8 @@ type
   /// Supports JSON (object/string) and binary (UTF-8 encoded) formats.
   /// All methods are static and thread-safe.
   /// Expiry calculation: Uses ISO8601 format for persistence, calculates from ExpiresIn if not present.
+  /// refresh_expires_in 0 or absent (and no stored expiry): RefreshTokenExpiry is IAM4D_NO_TOKEN_EXPIRY,
+  /// or AccessTokenExpiry when the response has no refresh token.
   /// Memory: Caller responsible for freeing returned TJSONObject instances.
   /// </remarks>
   TIAM4DTokenSerializer = class
@@ -113,10 +115,15 @@ begin
     Result.RefreshTokenExpiry := ISO8601ToDate(LExpiryStr, True)
   else
   begin
-    if Result.RefreshExpiresIn = 0 then
-      Result.RefreshTokenExpiry := IncDay(TDateTime.NowUTC, 10)
+    // 0 or absent: the server states no lifetime (Keycloak: offline token). No local expiry: the
+    // refresh token is used until the server refuses it. Without a refresh token the session
+    // cannot be renewed: it ends with the access token
+    if Result.RefreshExpiresIn <> 0 then
+      Result.RefreshTokenExpiry := TDateTime.NowUTC + Result.RefreshExpiresIn / IAM4D_SECOND_PER_DAY
+    else if Result.RefreshToken.Trim.IsEmpty then
+      Result.RefreshTokenExpiry := Result.AccessTokenExpiry
     else
-      Result.RefreshTokenExpiry := TDateTime.NowUTC + Result.RefreshExpiresIn / IAM4D_SECOND_PER_DAY;
+      Result.RefreshTokenExpiry := IAM4D_NO_TOKEN_EXPIRY;
   end;
 end;
 

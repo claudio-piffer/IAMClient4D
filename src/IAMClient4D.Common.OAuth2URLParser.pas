@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.Common.OAuth2URLParser.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -84,11 +84,14 @@ type
     /// <summary>
     /// Parses URL query string into name-value pairs
     /// </summary>
+    /// <exception cref="EConvertError">Malformed percent-encoding (e.g. %zz)</exception>
     class function ParseQueryString(const AQueryString: string): TStringList; static;
 
     /// <summary>
     /// Parses OAuth2 callback URL and extracts all relevant parameters
     /// </summary>
+    /// <exception cref="EIAM4DOAuth2CallbackException">URL or query that cannot be parsed. The
+    /// message names the class of the error, never the URL, which holds the code</exception>
     class function ParseOAuth2Callback(const ACallbackURL: string): TIAM4DOAuth2CallbackResult; static;
 
     /// <summary>
@@ -175,30 +178,36 @@ var
   LPosEqual: Integer;
 begin
   Result := TStringList.Create;
-  Result.NameValueSeparator := '=';
+  try
+    Result.NameValueSeparator := '=';
 
-  if AQueryString.Trim.IsEmpty then
-    Exit;
+    if AQueryString.Trim.IsEmpty then
+      Exit;
 
-  LPairs := AQueryString.Split(['&']);
-  for LPair in LPairs do
-  begin
-    LPosEqual := LPair.IndexOf('=');
-    if LPosEqual > 0 then
+    LPairs := AQueryString.Split(['&']);
+    for LPair in LPairs do
     begin
-      LName := TNetEncoding.URL.Decode(LPair.Substring(0, LPosEqual));
-      LValue := TNetEncoding.URL.Decode(LPair.Substring(LPosEqual + 1));
-      Result.AddPair(LName, LValue);
-    end
-    else if LPosEqual = 0 then
-    begin
-      Continue;
-    end
-    else
-    begin
-      LName := TNetEncoding.URL.Decode(LPair);
-      Result.AddPair(LName, '');
+      LPosEqual := LPair.IndexOf('=');
+      if LPosEqual > 0 then
+      begin
+        LName := TNetEncoding.URL.Decode(LPair.Substring(0, LPosEqual));
+        LValue := TNetEncoding.URL.Decode(LPair.Substring(LPosEqual + 1));
+        Result.AddPair(LName, LValue);
+      end
+      else if LPosEqual = 0 then
+      begin
+        Continue;
+      end
+      else
+      begin
+        LName := TNetEncoding.URL.Decode(LPair);
+        Result.AddPair(LName, '');
+      end;
     end;
+  except
+    // Decode raises on a malformed percent-encoding (%zz)
+    Result.Free;
+    raise;
   end;
 end;
 
@@ -238,7 +247,8 @@ begin
     end;
   except
     on E: Exception do
-      raise EIAM4DOAuth2CallbackException.CreateFmt('Failed to parse OAuth2 callback URL: %s', [E.Message]);
+      // Not E.Message: TURI writes the whole URL into it, authorization code included
+      raise EIAM4DOAuth2CallbackException.CreateFmt('Failed to parse OAuth2 callback URL (%s)', [E.ClassName]);
   end;
 end;
 

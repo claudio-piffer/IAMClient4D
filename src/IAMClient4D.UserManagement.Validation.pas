@@ -3,7 +3,7 @@
   Unit Name  : IAMClient4D.UserManagement.Validation.pas
   Project    : IAMClient4D
   Author     : Claudio Piffer
-  Copyright  : Copyright (c) 2018-2025 Claudio Piffer
+  Copyright  : Copyright (c) 2018-2026 Claudio Piffer
   License    : Apache License, Version 2.0, January 2004
   Source URL : https://github.com/claudio-piffer/IAMClient4D
 
@@ -43,11 +43,12 @@ type
   private
     class constructor Create;
     class destructor Destroy;
+    // Used only between a successful Enter and Leave of the gate of the unit
     class var FEmailRegex: TRegEx;
     class var FUsernameRegex: TRegEx;
     // TRegEx.IsMatch stores the subject in the shared instance: one match at a time
     class var FRegexLock: TObject;
-    class function IsMatch(const ARegex: TRegEx; const AValue: string): Boolean; static;
+    class function IsMatch(AEmail: Boolean; const AValue: string): Boolean; static;
   public
     /// <summary>
     /// Validates that UserID is not empty.
@@ -63,6 +64,13 @@ type
     class procedure ValidateUsername(const AUsername: string); static;
 
     /// <summary>
+    /// True when ValidateUsername accepts AUsername. AErrorMessage: '' when valid, otherwise the
+    /// message ValidateUsername raises.
+    /// </summary>
+    class function IsValidUsername(const AUsername: string): Boolean; overload; static;
+    class function IsValidUsername(const AUsername: string; out AErrorMessage: string): Boolean; overload; static;
+
+    /// <summary>
     /// Validates a username to look up: not empty, at most IAM4D_MAX_USERNAME_LENGTH characters.
     /// The format is left to Keycloak: any username it accepted can be found.
     /// </summary>
@@ -74,6 +82,13 @@ type
     /// </summary>
     /// <exception cref="EIAM4DInvalidUserDataException">Email is invalid</exception>
     class procedure ValidateEmail(const AEmail: string); static;
+
+    /// <summary>
+    /// True when ValidateEmail accepts AEmail (an empty email is not valid). AErrorMessage: '' when
+    /// valid, otherwise the message ValidateEmail raises.
+    /// </summary>
+    class function IsValidEmail(const AEmail: string): Boolean; overload; static;
+    class function IsValidEmail(const AEmail: string; out AErrorMessage: string): Boolean; overload; static;
 
     /// <summary>
     /// Validates that Password meets minimum requirements.
@@ -132,6 +147,14 @@ type
 
 implementation
 
+uses
+  IAMClient4D.Common.UnitGate;
+
+var
+  // Gate of FEmailRegex, FUsernameRegex and FRegexLock, open from the class constructor to the
+  // class destructor
+  GGate: TIAM4DUnitGate;
+
 { TIAM4DUserManagementValidator }
 
 class constructor TIAM4DUserManagementValidator.Create;
@@ -139,21 +162,49 @@ begin
   FEmailRegex := TRegEx.Create(IAM4D_EMAIL_REGEX_PATTERN, [roIgnoreCase, roCompiled]);
   FUsernameRegex := TRegEx.Create(IAM4D_USERNAME_REGEX_PATTERN, [roIgnoreCase, roCompiled]);
   FRegexLock := TObject.Create;
+  GGate.Open;
 end;
 
 class destructor TIAM4DUserManagementValidator.Destroy;
 begin
-  FRegexLock.Free;
+  // A thread that comes later finds the gate closed; one that does not leave it keeps the lock and
+  // the regular expressions (the RTL then releases only the variables)
+  if GGate.Close then
+  begin
+    FreeAndNil(FRegexLock);
+    FEmailRegex := Default(TRegEx);
+    FUsernameRegex := Default(TRegEx);
+  end
+  else
+  begin
+    TIAM4DUnitGate.Keep(FEmailRegex);
+    TIAM4DUnitGate.Keep(FUsernameRegex);
+  end;
 end;
 
-class function TIAM4DUserManagementValidator.IsMatch(const ARegex: TRegEx; const AValue: string): Boolean;
+class function TIAM4DUserManagementValidator.IsMatch(AEmail: Boolean; const AValue: string): Boolean;
 begin
-  // Validators run on pool threads (async managers)
-  TMonitor.Enter(FRegexLock);
+  // After the class destructor (a thread that outlives the unit): a regex of its own
+  if not GGate.Enter then
+  begin
+    if AEmail then
+      Exit(TRegEx.IsMatch(AValue, IAM4D_EMAIL_REGEX_PATTERN, [roIgnoreCase]))
+    else
+      Exit(TRegEx.IsMatch(AValue, IAM4D_USERNAME_REGEX_PATTERN, [roIgnoreCase]));
+  end;
   try
-    Result := ARegex.IsMatch(AValue);
+    // Validators run on pool threads (async managers)
+    TMonitor.Enter(FRegexLock);
+    try
+      if AEmail then
+        Result := FEmailRegex.IsMatch(AValue)
+      else
+        Result := FUsernameRegex.IsMatch(AValue);
+    finally
+      TMonitor.Exit(FRegexLock);
+    end;
   finally
-    TMonitor.Exit(FRegexLock);
+    GGate.Leave;
   end;
 end;
 
@@ -163,22 +214,35 @@ begin
     raise EIAM4DInvalidConfigurationException.Create('UserID cannot be empty');
 end;
 
-class procedure TIAM4DUserManagementValidator.ValidateUsername(const AUsername: string);
+class function TIAM4DUserManagementValidator.IsValidUsername(const AUsername: string;
+  out AErrorMessage: string): Boolean;
 begin
   if AUsername.IsEmpty then
-    raise EIAM4DInvalidUserDataException.Create('Username cannot be empty');
+    AErrorMessage := 'Username cannot be empty'
+  else if AUsername.Length < IAM4D_MIN_USERNAME_LENGTH then
+    AErrorMessage := Format('Username must be at least %d characters long', [IAM4D_MIN_USERNAME_LENGTH])
+  else if AUsername.Length > IAM4D_MAX_USERNAME_LENGTH then
+    AErrorMessage := Format('Username cannot exceed %d characters', [IAM4D_MAX_USERNAME_LENGTH])
+  else if not IsMatch(False, AUsername) then
+    AErrorMessage := 'Username can only contain letters, numbers, dots, underscores, hyphens, "@" and "+"'
+  else
+    AErrorMessage := '';
+  Result := AErrorMessage.IsEmpty;
+end;
 
-  if AUsername.Length < IAM4D_MIN_USERNAME_LENGTH then
-    raise EIAM4DInvalidUserDataException.Create(
-      Format('Username must be at least %d characters long', [IAM4D_MIN_USERNAME_LENGTH]));
+class function TIAM4DUserManagementValidator.IsValidUsername(const AUsername: string): Boolean;
+var
+  LError: string;
+begin
+  Result := IsValidUsername(AUsername, LError);
+end;
 
-  if AUsername.Length > IAM4D_MAX_USERNAME_LENGTH then
-    raise EIAM4DInvalidUserDataException.Create(
-      Format('Username cannot exceed %d characters', [IAM4D_MAX_USERNAME_LENGTH]));
-
-  if not IsMatch(FUsernameRegex, AUsername) then
-    raise EIAM4DInvalidUserDataException.Create(
-      'Username can only contain letters, numbers, dots, underscores, hyphens, "@" and "+"');
+class procedure TIAM4DUserManagementValidator.ValidateUsername(const AUsername: string);
+var
+  LError: string;
+begin
+  if not IsValidUsername(AUsername, LError) then
+    raise EIAM4DInvalidUserDataException.Create(LError);
 end;
 
 class procedure TIAM4DUserManagementValidator.ValidateUsernameLookup(const AUsername: string);
@@ -191,18 +255,33 @@ begin
       Format('Username cannot exceed %d characters', [IAM4D_MAX_USERNAME_LENGTH]));
 end;
 
-class procedure TIAM4DUserManagementValidator.ValidateEmail(const AEmail: string);
+class function TIAM4DUserManagementValidator.IsValidEmail(const AEmail: string;
+  out AErrorMessage: string): Boolean;
 begin
   if AEmail.IsEmpty then
-    raise EIAM4DInvalidUserDataException.Create('Email cannot be empty');
+    AErrorMessage := 'Email cannot be empty'
+  else if AEmail.Length > IAM4D_MAX_EMAIL_LENGTH then
+    AErrorMessage := Format('Email cannot exceed %d characters', [IAM4D_MAX_EMAIL_LENGTH])
+  else if not IsMatch(True, AEmail) then
+    AErrorMessage := Format('Email format is invalid: %s', [AEmail])
+  else
+    AErrorMessage := '';
+  Result := AErrorMessage.IsEmpty;
+end;
 
-  if AEmail.Length > IAM4D_MAX_EMAIL_LENGTH then
-    raise EIAM4DInvalidUserDataException.Create(
-      Format('Email cannot exceed %d characters', [IAM4D_MAX_EMAIL_LENGTH]));
+class function TIAM4DUserManagementValidator.IsValidEmail(const AEmail: string): Boolean;
+var
+  LError: string;
+begin
+  Result := IsValidEmail(AEmail, LError);
+end;
 
-  if not IsMatch(FEmailRegex, AEmail) then
-    raise EIAM4DInvalidUserDataException.Create(
-      Format('Email format is invalid: %s', [AEmail]));
+class procedure TIAM4DUserManagementValidator.ValidateEmail(const AEmail: string);
+var
+  LError: string;
+begin
+  if not IsValidEmail(AEmail, LError) then
+    raise EIAM4DInvalidUserDataException.Create(LError);
 end;
 
 class procedure TIAM4DUserManagementValidator.ValidatePassword(const APassword: string);
