@@ -844,6 +844,7 @@ This chapter covers the changes introduced in 3.1 that may affect existing 3.0 a
 
 - DMVCFramework 3.5.0, the final release (`3.5.0-silicon`), or later is required. Version 3.0 also accepted 3.5.0-silicon-rc10.
 - TMS Cryptography Pack 1.5.1 or later is required when using `IAM4D_TMS`.
+- TaurusTLS 1.1.0.61 or later is required when using `IAM4D_TAURUSTLS`. It is no longer a submodule of the repository: use your own copy and add its `Source` folder to the search path.
 - The DMVC units have moved from `src\DMVCMiddleware` to `src\DMVC`. Their unit names remain unchanged.
 - `src\Lib\DelphiCSPRNG` has been removed. Random bytes are now obtained directly from the operating system.
 
@@ -1009,7 +1010,7 @@ If you are upgrading from 2.x, review all the items below. Items 11 to 16 apply 
 8. Replace `TIAM4DTokenValidator` and remove references to deprecated exceptions and context keys.
 9. In Async.Core, handle `EAsyncTimeoutException`. In applications without a message loop, use `dmInline` or call `CheckSynchronize`.
 10. For DMVC, configure `IAM4DJWTBundle` with an `Audience`, handle CORS preflight before the filter, mark public documents with `[IAM4DPublic]` and parse timestamps in `CustomData` as ISO 8601 UTC.
-11. Replace `src\DMVCMiddleware` with `src\DMVC` in the search path and remove `src\Lib\DelphiCSPRNG\src`. Use the final DMVCFramework 3.5.0 release or later and TMS 1.5.1 or later where applicable.
+11. Replace `src\DMVCMiddleware` with `src\DMVC` in the search path and remove `src\Lib\DelphiCSPRNG\src`. Use the final DMVCFramework 3.5.0 release or later and, where applicable, TMS 1.5.1 or later or TaurusTLS 1.1.0.61 or later.
 12. Ensure that the UserInfo endpoint is reachable, or configure `WithUserLoadMode(ulmAuto)` / `ulmTokenOnly` as appropriate. Retrieve user information with `GetUser` and handle `EIAM4DSessionEndedException`.
 13. For DMVC, retrieve the email address and subject from `Context.IAMUser`, not `LoggedUser.UserName`. Provide a username for machine-to-machine tokens using a claim map, claims transformer or `UsernameFallbackToSubject`, and avoid empty role lists.
 14. In external callback mode, call `InitializeAuthorizationFlow` before every `GenerateAuthURL`. Use `CompleteAuthorizationFlow` only in this mode, and call `CancelAuthorizationFlow` to cancel an ongoing login.

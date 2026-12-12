@@ -105,6 +105,7 @@ Docker/config/nginx/ssl/certs/*
 # Python bytecode of the test generators
 __pycache__/
 
-# Third-party libraries at the default folders of the .dproj files (DMVCDir, TMSDir): not part of the repository
+# Third-party libraries at the default folders of the .dproj files (DMVCDir, TaurusTLSSource, TMSDir): not part of the repository
 /src/Lib/delphimvcframework/
+/src/Lib/TaurusTLS/
 /src/Lib/TMS/

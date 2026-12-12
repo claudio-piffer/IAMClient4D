@@ -33,7 +33,7 @@ tests\Crypto\run_tests.bat Linux64
 
 The script builds `IAM4DCryptoTest.dproj` once per provider (`/p:Provider=LockBox3|TMS|TaurusTLS`, separate DCU/EXE folders) and runs each executable. The TaurusTLS build runs once per folder in `OPENSSL_DIRS` (default: the folders among `C:\OpenSSL3-<platform>` and `C:\OpenSSL4-<platform>` that exist, run skipped when none does; a folder set explicitly must exist). Linux64 runs through WSL with the distribution OpenSSL.
 
-Variables: `RSVARS` (another RAD Studio), `OPENSSL_DIRS`, `TAURUSTLS_SOURCE` (TaurusTLS `Source` folder, default `src\Lib\TaurusTLS\Source` of the repository, the submodule), `TMSDir` (TMS Cryptography Pack folder, default `src\Lib\TMS` of the repository).
+Variables: `RSVARS` (another RAD Studio), `OPENSSL_DIRS`, `TAURUSTLS_SOURCE` (TaurusTLS `Source` folder, default `src\Lib\TaurusTLS\Source` of the repository, ignored by Git), `TMSDir` (TMS Cryptography Pack folder, default `src\Lib\TMS` of the repository).
 
 The executable can also be run directly; the optional argument is the OpenSSL folder (TaurusTLS builds only):
 

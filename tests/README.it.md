@@ -1,6 +1,6 @@
 # Test di IAMClient4D
 
-<!-- Traduzione italiana di tests/README.md, allineata al commit 2291ad7. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
+<!-- Traduzione italiana di tests/README.md, allineata al commit bdc2dee. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
 
 [English](README.md) | **Italiano**
 
@@ -33,7 +33,7 @@ Nessun controllo viene saltato in silenzio: quelli che non si possono eseguire (
 Variabili d'ambiente:
 
 - `RSVARS` (tutti gli script): il `rsvars.bat` del RAD Studio da usare (predefinito: RAD Studio 37.0 in `C:\Program Files (x86)\Embarcadero\Studio\37.0`).
-- `TAURUSTLS_SOURCE` (Crypto, TLS): la cartella `Source` di TaurusTLS (predefinita: `src\Lib\TaurusTLS\Source` del repository, cioè il submodule).
+- `TAURUSTLS_SOURCE` (Crypto, TLS): la cartella `Source` di TaurusTLS (predefinita: `src\Lib\TaurusTLS\Source` del repository, ignorata da Git).
 - `TMSDir` (Crypto): la cartella di TMS Cryptography Pack (predefinita: `src\Lib\TMS` del repository).
 - `DMVCDir` (DMVC): la cartella di DMVCFramework (predefinita: `src\Lib\delphimvcframework` del repository).
 - `IAM4D_ALLOW_SKIP=1` (IdentityProvider, TLS): se mancano Keycloak o OpenSSL, il controllo viene saltato invece di fallire.

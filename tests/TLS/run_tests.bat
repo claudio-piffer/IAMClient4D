@@ -5,7 +5,7 @@ rem Usage: run_tests.bat [Win32^|Win64^|Linux64]   (default Win64)
 rem Windows: OpenSSL from OPENSSL_DIR (default C:\OpenSSL4-<platform>, then C:\OpenSSL3-<platform>).
 rem Linux64 runs through WSL with the distribution OpenSSL; without WSL it only builds.
 rem Set RSVARS to the rsvars.bat of a different RAD Studio installation.
-rem Set TAURUSTLS_SOURCE to another TaurusTLS Source folder (default src\Lib\TaurusTLS\Source of the repository, the submodule).
+rem Set TAURUSTLS_SOURCE to another TaurusTLS Source folder (default src\Lib\TaurusTLS\Source of the repository).
 setlocal
 set "TEST_PLATFORM=%~1"
 if "%TEST_PLATFORM%"=="" set "TEST_PLATFORM=Win64"

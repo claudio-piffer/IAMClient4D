@@ -54,7 +54,7 @@ Most network operations exposed by `IIAM4DClient` and the Admin API managers are
 | Delphi | 12 or later. Tested with Delphi 13; `IAMClient4D.Config.inc` prevents compilation with older versions. |
 | Keycloak | 25 or later. Tested with 25.0, 26.7, and 26.8. Starting with 26.8.2, the Admin API requires the `kc-admin-api` client scope (see [KeycloakSetup.md](docs/reference/KeycloakSetup.md#admin-rest-api-client)). |
 | DMVCFramework | 3.5.0 or later, required only for the DMVC integration and not included. |
-| Crypto provider | LockBox3 (bundled and used by default), TaurusTLS with OpenSSL 3.x/4.x (`IAM4D_TAURUSTLS`, tested with TaurusTLS 1.1), or TMS Cryptography Pack 1.5.1 or later (`IAM4D_TMS`, commercial). ES256/384/512 require TaurusTLS or TMS. |
+| Crypto provider | LockBox3 (bundled and used by default), TaurusTLS with OpenSSL 3.x/4.x (`IAM4D_TAURUSTLS`, TaurusTLS 1.1.0.61 or later), or TMS Cryptography Pack 1.5.1 or later (`IAM4D_TMS`, commercial). ES256/384/512 require TaurusTLS or TMS. |
 | TLS | Protocol versions and cipher suites are determined by the platform (WinHTTP on Windows, libcurl on Linux, `NSURLSession` on macOS and iOS, and `HttpsURLConnection` on Android). The library does not enforce a minimum TLS version. To require TLS 1.2 or later, configure the operating system as described in [Security.md](docs/reference/Security.md#tls-versions-and-cipher-suites). |
 
 | Platform | Status |
@@ -68,7 +68,7 @@ Most network operations exposed by `IIAM4DClient` and the Admin API managers are
 
 ### Installation
 
-Clone the repository with its submodule using `git clone --recurse-submodules <repository URL>`. The submodule contains TaurusTLS (`src\Lib\TaurusTLS`), which is only required if you use the OpenSSL provider.
+Clone the repository using `git clone <repository URL>`. TaurusTLS is not included: it is only required if you use the OpenSSL provider.
 
 IAMClient4D does not require a Delphi package. Simply add the appropriate directories below to your project's search path. All paths are relative to the repository root, and the sample `.dproj` files use the same configuration.
 
@@ -82,9 +82,9 @@ IAMClient4D does not require a Delphi package. Simply add the appropriate direct
 
 The sample and test `.dproj` files locate third-party dependencies using three MSBuild properties: `DMVCDir` (the DMVCFramework root directory), `TaurusTLSSource` (the TaurusTLS `Source` directory), and `TMSDir` (the TMS Cryptography Pack sources).
 
-By default, these point to `src\Lib\delphimvcframework` (clone DMVCFramework here), `src\Lib\TaurusTLS\Source` (the submodule), and `src\Lib\TMS` (copy the TMS sources here). The DMVCFramework and TMS directories are ignored by Git. To use a different location, pass the corresponding property to MSBuild (for example, `/p:DMVCDir=...`) or define an environment variable with the same name. In the Delphi IDE, go to Tools > Options > Environment Variables.
+By default, these point to `src\Lib\delphimvcframework` (clone DMVCFramework here), `src\Lib\TaurusTLS\Source` (clone TaurusTLS into `src\Lib\TaurusTLS`), and `src\Lib\TMS` (copy the TMS sources here). These directories are ignored by Git. To use a different location, pass the corresponding property to MSBuild (for example, `/p:DMVCDir=...`) or define an environment variable with the same name. In the Delphi IDE, go to Tools > Options > Environment Variables.
 
-[LockBox3](https://github.com/TurboPack/LockBox3) is bundled under its original MPL 2.0 license (see `src\Lib\LockBox3`). It includes a patch, so please use the copy provided in this repository. [TaurusTLS](https://github.com/TaurusTLS-Developers/TaurusTLS) is available as an optional submodule at `src\Lib\TaurusTLS`. [DelphiMVCFramework](https://github.com/danieleteti/delphimvcframework) (Apache 2.0) and the commercial TMS Cryptography Pack are not included.
+[LockBox3](https://github.com/TurboPack/LockBox3) is bundled under its original MPL 2.0 license (see `src\Lib\LockBox3`). It includes a patch, so please use the copy provided in this repository. [TaurusTLS](https://github.com/TaurusTLS-Developers/TaurusTLS), [DelphiMVCFramework](https://github.com/danieleteti/delphimvcframework) (Apache 2.0) and the commercial TMS Cryptography Pack are not included.
 
 ## Quick start in 5 minutes
 
@@ -413,7 +413,7 @@ Cancelling a login is not treated as an error: `OnFinally` is called, but `OnErr
 
 **Upgrading from 2.x:** Version 3.0 introduced several behavioural changes, primarily to enforce stricter security checks. Plain HTTP to remote hosts is rejected unless explicitly allowed, redirects are no longer followed, ID tokens are fully validated, network and Admin API failures use typed exceptions, and DMVC role checks are case-sensitive. `TIAM4DJWTMiddleware` was also deprecated. The [migration guide](docs/MIGRATION_3.1.md) explains each change with before-and-after code examples. The [CHANGELOG](CHANGELOG.md) contains the complete list.
 
-**Upgrading from 3.0 to 3.1:** The DMVC integration now requires DMVCFramework 3.5.0, and the TMS provider requires TMS Cryptography Pack 1.5.1. The DMVC units have moved to `src\DMVC`, and `src\Lib\DelphiCSPRNG\src` must be removed from the project search path. Login now calls UserInfo by default; use `WithUserLoadMode(ulmTokenOnly)` if you want to rely on the token alone. In DMVC, `LoggedUser.UserName` now represents the username, and interfaces such as `IIAM4DClient` and `IIAM4DClientConfigBuilder` have new methods.
+**Upgrading from 3.0 to 3.1:** The DMVC integration now requires DMVCFramework 3.5.0, the TMS provider requires TMS Cryptography Pack 1.5.1, and the OpenSSL provider requires TaurusTLS 1.1.0.61, which is no longer a submodule (use your own copy). The DMVC units have moved to `src\DMVC`, and `src\Lib\DelphiCSPRNG\src` must be removed from the project search path. Login now calls UserInfo by default; use `WithUserLoadMode(ulmTokenOnly)` if you want to rely on the token alone. In DMVC, `LoggedUser.UserName` now represents the username, and interfaces such as `IIAM4DClient` and `IIAM4DClientConfigBuilder` have new methods.
 
 Chapter 11 of the [migration guide](docs/MIGRATION_3.1.md#11-from-30-to-31) explains how to adapt your code, with examples of the old and new APIs. The *Breaking* section of the [CHANGELOG](CHANGELOG.md#310---2026-12-12) lists all incompatible changes.
 

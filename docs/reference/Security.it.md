@@ -1,6 +1,6 @@
 # Guida di riferimento alla sicurezza
 
-<!-- Traduzione italiana di docs/reference/Security.md, allineata al commit 679dc74. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
+<!-- Traduzione italiana di docs/reference/Security.md, allineata al commit bdc2dee. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
 
 [English](Security.md) | **Italiano**
 
@@ -311,9 +311,9 @@ Il provider crittografico si sceglie in fase di compilazione in `src/IAMClient4D
 |---|---|---|---|---|
 | nessuno (predefinito) | `IAM4D_CRYPTO_LOCKBOX3` | LockBox3: `IAMClient4D.Security.Crypto.LockBox3` | AES-256-CBC + HMAC-SHA256: `IAMClient4D.Storage.Crypto.LockBox3` | LockBox3, incluso in `src/Lib/LockBox3` |
 | `IAM4D_TMS` | `IAM4D_CRYPTO_TMS` | TMS Cryptography Pack: `IAMClient4D.Security.Crypto.TMS` | AES-256-GCM: `IAMClient4D.Storage.Crypto.TMS` | TMS Cryptography Pack 1.5.1 o successivo nel search path (licenza commerciale) |
-| `IAM4D_TAURUSTLS` | `IAM4D_CRYPTO_TAURUSTLS` | OpenSSL tramite TaurusTLS: `IAMClient4D.Security.Crypto.TaurusTLS`, `IAMClient4D.Crypto.TaurusTLS.Common` | AES-256-GCM: `IAMClient4D.Storage.Crypto.TaurusTLS` | la cartella `Source` di TaurusTLS nel search path (Indy di Delphi; testato con TaurusTLS 1.1), OpenSSL 3.0 o successivo distribuito con l'applicazione |
+| `IAM4D_TAURUSTLS` | `IAM4D_CRYPTO_TAURUSTLS` | OpenSSL tramite TaurusTLS: `IAMClient4D.Security.Crypto.TaurusTLS`, `IAMClient4D.Crypto.TaurusTLS.Common` | AES-256-GCM: `IAMClient4D.Storage.Crypto.TaurusTLS` | la cartella `Source` di TaurusTLS nel search path (Indy di Delphi; TaurusTLS 1.1.0.61 o successivo), OpenSSL 3.0 o successivo distribuito con l'applicazione |
 
-Definire sia `IAM4D_TMS` sia `IAM4D_TAURUSTLS` provoca un errore fatale di compilazione. Per abilitare uno dei due provider, togliere il punto da `{.$DEFINE IAM4D_TMS}` o da `{.$DEFINE IAM4D_TAURUSTLS}`, poi ricompilare il progetto e le sue dipendenze. TaurusTLS non è incluso nella libreria: va clonato a parte oppure ottenuto inizializzando il submodule facoltativo con `git submodule update --init src/Lib/TaurusTLS`.
+Definire sia `IAM4D_TMS` sia `IAM4D_TAURUSTLS` provoca un errore fatale di compilazione. Per abilitare uno dei due provider, togliere il punto da `{.$DEFINE IAM4D_TMS}` o da `{.$DEFINE IAM4D_TAURUSTLS}`, poi ricompilare il progetto e le sue dipendenze. TaurusTLS non è incluso nella libreria: va clonato a parte.
 
 | Algoritmi | LockBox3 | TMS | TaurusTLS |
 |---|---|---|---|

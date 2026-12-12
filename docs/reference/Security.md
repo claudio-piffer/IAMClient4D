@@ -309,9 +309,9 @@ Select the crypto provider at compile time in `src/IAMClient4D.Config.inc`, or d
 |---|---|---|---|---|
 | none (default) | `IAM4D_CRYPTO_LOCKBOX3` | LockBox3: `IAMClient4D.Security.Crypto.LockBox3` | AES-256-CBC + HMAC-SHA256: `IAMClient4D.Storage.Crypto.LockBox3` | LockBox3, shipped in `src/Lib/LockBox3` |
 | `IAM4D_TMS` | `IAM4D_CRYPTO_TMS` | TMS Cryptography Pack: `IAMClient4D.Security.Crypto.TMS` | AES-256-GCM: `IAMClient4D.Storage.Crypto.TMS` | TMS Cryptography Pack 1.5.1 or later in the search path (commercial license) |
-| `IAM4D_TAURUSTLS` | `IAM4D_CRYPTO_TAURUSTLS` | OpenSSL through TaurusTLS: `IAMClient4D.Security.Crypto.TaurusTLS`, `IAMClient4D.Crypto.TaurusTLS.Common` | AES-256-GCM: `IAMClient4D.Storage.Crypto.TaurusTLS` | the TaurusTLS `Source` folder in the search path (Indy of Delphi; tested with TaurusTLS 1.1), OpenSSL 3.0 or later deployed |
+| `IAM4D_TAURUSTLS` | `IAM4D_CRYPTO_TAURUSTLS` | OpenSSL through TaurusTLS: `IAMClient4D.Security.Crypto.TaurusTLS`, `IAMClient4D.Crypto.TaurusTLS.Common` | AES-256-GCM: `IAMClient4D.Storage.Crypto.TaurusTLS` | the TaurusTLS `Source` folder in the search path (Indy of Delphi; TaurusTLS 1.1.0.61 or later), OpenSSL 3.0 or later deployed |
 
-Defining both `IAM4D_TMS` and `IAM4D_TAURUSTLS` causes a fatal compilation error. To enable either provider, remove the dot from `{.$DEFINE IAM4D_TMS}` or `{.$DEFINE IAM4D_TAURUSTLS}`, then rebuild the project and its dependencies. TaurusTLS is not bundled with the library: clone it separately or initialise the optional submodule with `git submodule update --init src/Lib/TaurusTLS`.
+Defining both `IAM4D_TMS` and `IAM4D_TAURUSTLS` causes a fatal compilation error. To enable either provider, remove the dot from `{.$DEFINE IAM4D_TMS}` or `{.$DEFINE IAM4D_TAURUSTLS}`, then rebuild the project and its dependencies. TaurusTLS is not bundled with the library: clone it separately.
 
 | Algorithms | LockBox3 | TMS | TaurusTLS |
 |---|---|---|---|

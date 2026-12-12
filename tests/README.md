@@ -31,7 +31,7 @@ Nothing is skipped silently: a check that cannot run (no Internet, an optional K
 Environment variables:
 
 - `RSVARS` (every script): the `rsvars.bat` of the RAD Studio to use (default: RAD Studio 37.0 in `C:\Program Files (x86)\Embarcadero\Studio\37.0`).
-- `TAURUSTLS_SOURCE` (Crypto, TLS): the TaurusTLS `Source` folder (default `src\Lib\TaurusTLS\Source` of the repository, the submodule).
+- `TAURUSTLS_SOURCE` (Crypto, TLS): the TaurusTLS `Source` folder (default `src\Lib\TaurusTLS\Source` of the repository, ignored by Git).
 - `TMSDir` (Crypto): the TMS Cryptography Pack folder (default `src\Lib\TMS` of the repository).
 - `DMVCDir` (DMVC): the DMVCFramework folder (default `src\Lib\delphimvcframework` of the repository).
 - `IAM4D_ALLOW_SKIP=1` (IdentityProvider, TLS): a missing Keycloak or OpenSSL is a skip instead of a failure.

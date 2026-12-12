@@ -1,6 +1,6 @@
 # Guida di migrazione a IAMClient4D 3.1 (dalla 2.x e dalla 3.0)
 
-<!-- Traduzione italiana di docs/MIGRATION_3.1.md, allineata al commit 55335c1. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
+<!-- Traduzione italiana di docs/MIGRATION_3.1.md, allineata al commit 5104480. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
 
 [English](MIGRATION_3.1.md) | **Italiano**
 
@@ -844,6 +844,7 @@ Questa sezione descrive le modifiche della 3.1 che possono introdurre incompatib
 
 - È richiesta la versione definitiva di DMVCFramework 3.5.0 (`3.5.0-silicon`) o una versione successiva. La 3.0 accettava anche la release candidate 3.5.0-silicon-rc10.
 - Per `IAM4D_TMS` è richiesto TMS Cryptography Pack 1.5.1 o successivo.
+- Per `IAM4D_TAURUSTLS` è richiesto TaurusTLS 1.1.0.61 o successivo. Non è più un submodule del repository: si usa la propria copia, aggiungendo la sua cartella `Source` al search path.
 - Le unit relative a DMVCFramework sono state spostate da `src\DMVCMiddleware` a `src\DMVC`, mantenendo invariati i nomi.
 - La libreria `src\Lib\DelphiCSPRNG` è stata rimossa: i byte casuali vengono ora generati utilizzando le funzionalità del sistema operativo.
 
@@ -1009,7 +1010,7 @@ I punti da 1 a 10 riguardano la migrazione dalla 2.x. I punti da 11 a 16 si appl
 8. Sostituire `TIAM4DTokenValidator` e rimuovere i riferimenti alle eccezioni e alle chiavi di contesto deprecate.
 9. In Async.Core, gestire `EAsyncTimeoutException` e utilizzare `dmInline` o `CheckSynchronize` nelle applicazioni prive di message loop.
 10. Per DMVCFramework, utilizzare `IAM4DJWTBundle` configurando `Audience`, gestire il preflight CORS prima del filtro, contrassegnare i documenti pubblici con `[IAM4DPublic]` e leggere le date di `CustomData` in formato ISO 8601 UTC.
-11. Aggiornare il search path: utilizzare `src\DMVC` al posto di `src\DMVCMiddleware` e rimuovere `src\Lib\DelphiCSPRNG\src`. Verificare di utilizzare DMVCFramework 3.5.0 (release definitiva) o successiva e TMS 1.5.1 o successivo.
+11. Aggiornare il search path: utilizzare `src\DMVC` al posto di `src\DMVCMiddleware` e rimuovere `src\Lib\DelphiCSPRNG\src`. Verificare di utilizzare DMVCFramework 3.5.0 (release definitiva) o successiva e, dove servono, TMS 1.5.1 o successivo oppure TaurusTLS 1.1.0.61 o successivo.
 12. Per il login, verificare che l'endpoint UserInfo sia raggiungibile oppure configurare `WithUserLoadMode(ulmAuto)` / `ulmTokenOnly`. Recuperare i dati dell'utente tramite `GetUser` e gestire `EIAM4DSessionEndedException`.
 13. In DMVCFramework, leggere l'email e il subject da `Context.IAMUser`, non da `LoggedUser.UserName`. Prevedere uno username per i token machine-to-machine (mappa dei claim, claims transformer o `UsernameFallbackToSubject`) e verificare che le liste dei ruoli richiesti non siano vuote.
 14. Nella modalità di callback esterna, chiamare `InitializeAuthorizationFlow` prima di ogni `GenerateAuthURL`. Utilizzare `CompleteAuthorizationFlow` soltanto in questa modalità e `CancelAuthorizationFlow` per interrompere un login in corso.

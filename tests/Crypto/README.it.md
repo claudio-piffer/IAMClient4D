@@ -1,6 +1,6 @@
 # Test di crittografia di IAMClient4D
 
-<!-- Traduzione italiana di tests/Crypto/README.md, allineata al commit 679dc74. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
+<!-- Traduzione italiana di tests/Crypto/README.md, allineata al commit bdc2dee. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
 
 [English](README.md) | **Italiano**
 
@@ -35,7 +35,7 @@ tests\Crypto\run_tests.bat Linux64
 
 Lo script compila `IAM4DCryptoTest.dproj` una volta per provider (`/p:Provider=LockBox3|TMS|TaurusTLS`, con cartelle DCU/EXE separate) ed esegue ciascun eseguibile. La build TaurusTLS viene eseguita una volta per ogni cartella di `OPENSSL_DIRS` (predefinite: quelle esistenti tra `C:\OpenSSL3-<platform>` e `C:\OpenSSL4-<platform>`; se non ne esiste nessuna, l'esecuzione viene saltata; una cartella indicata esplicitamente deve esistere). Linux64 viene eseguito tramite WSL con l'OpenSSL della distribuzione.
 
-Variabili: `RSVARS` (un altro RAD Studio), `OPENSSL_DIRS`, `TAURUSTLS_SOURCE` (cartella `Source` di TaurusTLS, predefinita `src\Lib\TaurusTLS\Source` del repository, cioè il submodule), `TMSDir` (cartella di TMS Cryptography Pack, predefinita `src\Lib\TMS` del repository).
+Variabili: `RSVARS` (un altro RAD Studio), `OPENSSL_DIRS`, `TAURUSTLS_SOURCE` (cartella `Source` di TaurusTLS, predefinita `src\Lib\TaurusTLS\Source` del repository, ignorata da Git), `TMSDir` (cartella di TMS Cryptography Pack, predefinita `src\Lib\TMS` del repository).
 
 L'eseguibile si può anche lanciare direttamente; l'argomento opzionale è la cartella di OpenSSL (solo per le build TaurusTLS):
 

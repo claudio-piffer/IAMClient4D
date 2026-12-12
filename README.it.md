@@ -1,4 +1,4 @@
-<!-- Traduzione italiana di README.md, allineata al commit 55335c1. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
+<!-- Traduzione italiana di README.md, allineata al commit 5104480. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
 
 <div align="center">
 
@@ -56,7 +56,7 @@ La maggior parte delle operazioni di rete esposte da `IIAM4DClient` e dai manage
 | Delphi | 12 o successiva. Test effettuati con Delphi 13; `IAMClient4D.Config.inc` impedisce la compilazione con le versioni precedenti. |
 | Keycloak | 25 o successiva. Test effettuati con le versioni 25.0, 26.7 e 26.8. A partire dalla 26.8.2, l'Admin API richiede il client scope `kc-admin-api` (vedere [KeycloakSetup.md](docs/reference/KeycloakSetup.it.md#client-per-ladmin-rest-api)). |
 | DMVCFramework | 3.5.0 o successiva, necessaria solo per l'integrazione con DMVC e non inclusa. |
-| Provider crittografico | LockBox3 (incluso e usato come predefinito), TaurusTLS con OpenSSL 3.x/4.x (`IAM4D_TAURUSTLS`, testato con TaurusTLS 1.1) oppure TMS Cryptography Pack 1.5.1 o successivo (`IAM4D_TMS`, commerciale). ES256/384/512 richiedono TaurusTLS o TMS. |
+| Provider crittografico | LockBox3 (incluso e usato come predefinito), TaurusTLS con OpenSSL 3.x/4.x (`IAM4D_TAURUSTLS`, TaurusTLS 1.1.0.61 o successivo) oppure TMS Cryptography Pack 1.5.1 o successivo (`IAM4D_TMS`, commerciale). ES256/384/512 richiedono TaurusTLS o TMS. |
 | TLS | Le versioni del protocollo e le cipher suite dipendono dalla piattaforma (WinHTTP su Windows, libcurl su Linux, `NSURLSession` su macOS e iOS, `HttpsURLConnection` su Android). La libreria non impone una versione minima di TLS. Per richiedere TLS 1.2 o successivo, configurare il sistema operativo come descritto in [Security.md](docs/reference/Security.it.md#versioni-tls-e-cipher-suite). |
 
 | Piattaforma | Stato |
@@ -70,7 +70,7 @@ La maggior parte delle operazioni di rete esposte da `IIAM4DClient` e dai manage
 
 ### Installazione
 
-Clonare il repository insieme al suo submodule con `git clone --recurse-submodules <repository URL>`. Il submodule contiene TaurusTLS (`src\Lib\TaurusTLS`), necessario solo se si usa il provider OpenSSL.
+Clonare il repository con `git clone <repository URL>`. TaurusTLS non è incluso: serve solo se si usa il provider OpenSSL.
 
 IAMClient4D non richiede un package Delphi: basta aggiungere al search path del progetto le cartelle indicate di seguito, a seconda dell'uso. Tutti i percorsi sono relativi alla radice del repository e i file `.dproj` degli esempi usano la stessa configurazione.
 
@@ -84,9 +84,9 @@ IAMClient4D non richiede un package Delphi: basta aggiungere al search path del 
 
 I file `.dproj` degli esempi e dei test individuano le dipendenze di terze parti tramite tre proprietà MSBuild: `DMVCDir` (la cartella radice di DMVCFramework), `TaurusTLSSource` (la cartella `Source` di TaurusTLS) e `TMSDir` (i sorgenti di TMS Cryptography Pack).
 
-Per impostazione predefinita puntano a `src\Lib\delphimvcframework` (dove clonare DMVCFramework), a `src\Lib\TaurusTLS\Source` (il submodule) e a `src\Lib\TMS` (dove copiare i sorgenti TMS). Le cartelle di DMVCFramework e di TMS sono ignorate da Git. Per usare un percorso diverso, passare a MSBuild la proprietà corrispondente (ad esempio `/p:DMVCDir=...`) oppure definire una variabile d'ambiente con lo stesso nome. Nell'IDE di Delphi le variabili d'ambiente si impostano in Tools > Options > Environment Variables.
+Per impostazione predefinita puntano a `src\Lib\delphimvcframework` (dove clonare DMVCFramework), a `src\Lib\TaurusTLS\Source` (clonare TaurusTLS in `src\Lib\TaurusTLS`) e a `src\Lib\TMS` (dove copiare i sorgenti TMS). Queste cartelle sono ignorate da Git. Per usare un percorso diverso, passare a MSBuild la proprietà corrispondente (ad esempio `/p:DMVCDir=...`) oppure definire una variabile d'ambiente con lo stesso nome. Nell'IDE di Delphi le variabili d'ambiente si impostano in Tools > Options > Environment Variables.
 
-[LockBox3](https://github.com/TurboPack/LockBox3) è incluso con la sua licenza originale MPL 2.0 (vedere `src\Lib\LockBox3`). Contiene una patch, quindi va usata la copia fornita in questo repository. [TaurusTLS](https://github.com/TaurusTLS-Developers/TaurusTLS) è disponibile come submodule opzionale in `src\Lib\TaurusTLS`. [DelphiMVCFramework](https://github.com/danieleteti/delphimvcframework) (Apache 2.0) e il TMS Cryptography Pack, che è commerciale, non sono inclusi.
+[LockBox3](https://github.com/TurboPack/LockBox3) è incluso con la sua licenza originale MPL 2.0 (vedere `src\Lib\LockBox3`). Contiene una patch, quindi va usata la copia fornita in questo repository. [TaurusTLS](https://github.com/TaurusTLS-Developers/TaurusTLS), [DelphiMVCFramework](https://github.com/danieleteti/delphimvcframework) (Apache 2.0) e il TMS Cryptography Pack, che è commerciale, non sono inclusi.
 
 ## Avvio rapido in 5 minuti
 
@@ -415,7 +415,7 @@ L'annullamento di un login non è considerato un errore: viene chiamato `OnFinal
 
 **Aggiornamento dalla 2.x:** la versione 3.0 ha introdotto diversi cambiamenti di comportamento, soprattutto per applicare controlli di sicurezza più severi. L'HTTP in chiaro verso host remoti viene rifiutato se non è consentito esplicitamente, i redirect non vengono più seguiti, gli ID token vengono validati completamente, gli errori di rete e dell'Admin API usano eccezioni tipizzate e i controlli sui ruoli in DMVC distinguono tra maiuscole e minuscole. Inoltre `TIAM4DJWTMiddleware` è stato deprecato. La [guida di migrazione](docs/MIGRATION_3.1.it.md) spiega ogni modifica con esempi di codice prima e dopo; il [CHANGELOG](CHANGELOG.it.md) contiene l'elenco completo.
 
-**Aggiornamento dalla 3.0 alla 3.1:** l'integrazione con DMVC richiede ora DMVCFramework 3.5.0 e il provider TMS richiede TMS Cryptography Pack 1.5.1. Le unit DMVC sono state spostate in `src\DMVC` e `src\Lib\DelphiCSPRNG\src` va tolto dal search path del progetto. Il login chiama ora UserInfo per impostazione predefinita; per basarsi sul solo token si usa `WithUserLoadMode(ulmTokenOnly)`. In DMVC, `LoggedUser.UserName` contiene ora lo username e interfacce come `IIAM4DClient` e `IIAM4DClientConfigBuilder` hanno nuovi metodi.
+**Aggiornamento dalla 3.0 alla 3.1:** l'integrazione con DMVC richiede ora DMVCFramework 3.5.0, il provider TMS richiede TMS Cryptography Pack 1.5.1 e il provider OpenSSL richiede TaurusTLS 1.1.0.61, che non è più un submodule (si usa la propria copia). Le unit DMVC sono state spostate in `src\DMVC` e `src\Lib\DelphiCSPRNG\src` va tolto dal search path del progetto. Il login chiama ora UserInfo per impostazione predefinita; per basarsi sul solo token si usa `WithUserLoadMode(ulmTokenOnly)`. In DMVC, `LoggedUser.UserName` contiene ora lo username e interfacce come `IIAM4DClient` e `IIAM4DClientConfigBuilder` hanno nuovi metodi.
 
 Il capitolo 11 della [guida di migrazione](docs/MIGRATION_3.1.it.md#11-dalla-30-alla-31) spiega come adattare il codice, con esempi delle API vecchie e nuove. La sezione *Modifiche incompatibili* del [CHANGELOG](CHANGELOG.it.md#310---2026-12-12) elenca tutte le modifiche incompatibili.
 
