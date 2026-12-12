@@ -263,7 +263,7 @@ Federated identities link a user to accounts at the realm's external identity pr
 | `GetUserSessions(AUserID)`, `GetUserSessionCount` | `GET users/{id}/sessions` | Regular sessions only (no offline sessions) |
 | `RevokeUserSession(AUserID, ASessionID)` | `GET users/{id}/sessions`, then `DELETE sessions/{sessionId}` | Ends a single session belonging to the specified user. If the session ID is not in the user's session list, raises `EIAM4DHTTPNotFoundException` without sending the `DELETE`, which could otherwise end any session in the realm. Only regular sessions are supported. An offline session, whose separate ID is not returned by `GetUserSessions`, raises `EIAM4DHTTPNotFoundException` and remains active. Use `RevokeUserConsent` to end a client's offline sessions. |
 | `RevokeUserConsent(AUserID, AClientID)` | `DELETE users/{id}/consents/{clientId}` | Pass the client's `clientId` as `AClientID`, not its internal ID. Revokes the user's consent for that client and the associated offline tokens; their refresh tokens are subsequently rejected (Keycloak 26.8.2). Regular sessions remain active (see `LogoutUser` and `RevokeUserSession`). Raises `EIAM4DHTTPNotFoundException` if there is neither consent nor an offline token to revoke for that client, or if the user or client is unknown. |
-| `LogoutUser(AUserID)` | `POST users/{id}/logout` | Ends the user's regular sessions. Offline sessions remain active, and their refresh tokens continue to work (Keycloak 26.8). |
+| `LogoutUser(AUserID)` | `POST users/{id}/logout` | Ends the user's regular sessions. Offline sessions remain active, and their refresh tokens continue to work (Keycloak 26.8.2). |
 
 ## Errors
 

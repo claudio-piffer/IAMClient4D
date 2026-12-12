@@ -1,6 +1,6 @@
 # Admin API di Keycloak: gestione degli utenti
 
-<!-- Traduzione italiana di docs/reference/AdminAPI.md, allineata al commit 679dc74. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
+<!-- Traduzione italiana di docs/reference/AdminAPI.md, allineata al commit a2863ab. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
 
 [English](AdminAPI.md) | **Italiano**
 
@@ -265,7 +265,7 @@ Le identità federate collegano un utente ad account presso gli identity provide
 | `GetUserSessions(AUserID)`, `GetUserSessionCount` | `GET users/{id}/sessions` | Solo sessioni normali (nessuna sessione offline) |
 | `RevokeUserSession(AUserID, ASessionID)` | `GET users/{id}/sessions`, poi `DELETE sessions/{sessionId}` | Chiude una singola sessione dell'utente indicato. Se l'ID della sessione non è nell'elenco delle sessioni dell'utente, solleva `EIAM4DHTTPNotFoundException` senza inviare la `DELETE`, che altrimenti potrebbe chiudere qualsiasi sessione del realm. Sono supportate solo le sessioni normali. Una sessione offline, il cui ID distinto non viene restituito da `GetUserSessions`, solleva `EIAM4DHTTPNotFoundException` e resta attiva. Per chiudere le sessioni offline di un client, usare `RevokeUserConsent`. |
 | `RevokeUserConsent(AUserID, AClientID)` | `DELETE users/{id}/consents/{clientId}` | Passare come `AClientID` il `clientId` del client, non il suo ID interno. Revoca il consenso dell'utente per quel client e i relativi token offline, i cui refresh token vengono poi rifiutati (Keycloak 26.8.2). Le sessioni normali restano attive (vedere `LogoutUser` e `RevokeUserSession`). Solleva `EIAM4DHTTPNotFoundException` se per quel client non ci sono né un consenso né un token offline da revocare, oppure se l'utente o il client non esistono. |
-| `LogoutUser(AUserID)` | `POST users/{id}/logout` | Chiude le sessioni normali dell'utente. Le sessioni offline restano attive e i loro refresh token continuano a funzionare (Keycloak 26.8). |
+| `LogoutUser(AUserID)` | `POST users/{id}/logout` | Chiude le sessioni normali dell'utente. Le sessioni offline restano attive e i loro refresh token continuano a funzionare (Keycloak 26.8.2). |
 
 ## Errori
 
