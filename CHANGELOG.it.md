@@ -1,6 +1,6 @@
 # Changelog
 
-<!-- Traduzione italiana di CHANGELOG.md, allineata al commit 679dc74. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
+<!-- Traduzione italiana di CHANGELOG.md, allineata al commit 60e2d78. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
 
 [English](CHANGELOG.md) | **Italiano**
 
@@ -13,6 +13,7 @@ Il formato segue [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Il pr
 ### In evidenza
 
 - **Un modello unico per l'utente autenticato:** `IIAM4DUser` offre alle applicazioni un modo coerente per accedere alle informazioni dell'utente. Le applicazioni client lo ottengono dall'ID token e dall'endpoint UserInfo (`GetUser`, `LoadUser`), le applicazioni DMVC vi accedono tramite `Context.IAMUser`, a partire dall'access token e da UserInfo, e i servizi che ricevono un access token da un client possono usare `TIAM4DUserInfoClient`. I claim personalizzati mappati in Keycloak, come il codice fiscale fornito da SPID e CIE, sono esposti come attributi.
+- **Access token senza dati personali:** un realm può tenere i dati personali fuori dagli access token (protocol mapper con "Add to access token" disattivato). In DMVC lo username viene letto da UserInfo in qualsiasi modalità di caricamento, gli altri dati dell'utente con `ulmAuto` o `ulmAlwaysUserInfo`; fuori da DMVC, `TIAM4DUserInfoClient` fa lo stesso per un access token ricevuto da un client.
 - **Supporto per le DLL:** `TAsyncCore.ThreadPool` consente di scaricare la libreria senza che si blocchi e senza lasciare thread residui.
 - **Concorrenza migliorata nel client Keycloak:** gestione più affidabile di `Configure` mentre il client è in uso, dei login simultanei, degli errori di salvataggio dei token e della chiusura dell'applicazione.
 - **Sicurezza rafforzata:** validazione di `at_hash`, limiti alla dimensione delle risposte per gli endpoint di protocollo, la discovery, il JWKS e l'Admin API, controlli sull'HTTP in chiaro basati sullo schema (anche per l'Admin API), rifiuto dei nomi di membro JSON duplicati nei JWT, AES-256-CBC standard nel provider LockBox3, orologi monotoni per gli intervalli interni e backoff per gli aggiornamenti del JWKS.

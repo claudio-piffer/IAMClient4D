@@ -1,4 +1,4 @@
-<!-- Traduzione italiana di README.md, allineata al commit 8881dd1. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
+<!-- Traduzione italiana di README.md, allineata al commit 60e2d78. La fonte è il testo inglese: ogni modifica va fatta prima lì. -->
 
 <div align="center">
 
@@ -273,6 +273,7 @@ var LAdvanced := Context.Keycloak.GetClientAccess('api-server').HasRole('calcula
 ```
 
 - Per consentire le richieste anonime si applica `[IAM4DPublic]` a un controller o a una action. Per le Minimal API, `IAM4DJWTEndpointFilter` protegge un gruppo di route.
+- Gli access token non devono per forza contenere dati personali: le informazioni dell'utente che mancano vengono lette da UserInfo con il bearer token della richiesta (vedere i due punti successivi). Fuori da DMVC, `TIAM4DUserInfoClient` fa lo stesso.
 - Per impostazione predefinita `Context.IAMUser` viene popolato dall'access token. Con `Config.User.LoadMode := ulmAuto`, quando mancano informazioni obbligatorie sull'utente viene eseguita una richiesta a UserInfo con il bearer token ricevuto. Con `ulmAlwaysUserInfo` le informazioni sull'utente vengono sempre caricate tramite UserInfo. La risposta viene integrata con i claim del token (i valori di UserInfo prevalgono) e messa in cache per issuer, subject, client e scope.
 - `LoggedUser.UserName` contiene sempre lo username (`preferred_username` per impostazione predefinita), mai l'indirizzo email o il solo subject. Se il token non contiene uno username, viene interrogato UserInfo, qualunque sia la modalità di caricamento. Se lo username manca anche lì, le action protette restituiscono HTTP 403. Per i token machine-to-machine privi di username, mappare un claim diverso oppure abilitare `Config.User.UsernameFallbackToSubject` (`UserName` diventa allora `sub:` seguito dal subject, oppure `client:` seguito dall'`azp`). Vedere [DMVC.md](docs/reference/DMVC.it.md#authorizerequest).
 - Ruoli, scope, gruppi e nomi dei claim distinguono tra maiuscole e minuscole. I ruoli di client vengono presi dal client identificato da `Audience` (e da `ExpectedAzp`).
